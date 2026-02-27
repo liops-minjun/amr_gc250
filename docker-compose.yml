@@ -5,7 +5,7 @@ services:
       dockerfile: src/amr_gc250/Dockerfile
       args:
         AMR_GC250_SRC_REL: ${AMR_GC250_SRC_REL:-src/amr_gc250}
-        INTERFACES_SRC_REL: ${INTERFACES_SRC_REL:-src/navigation_interfaces}
+        INTERFACES_SRC_REL: ${INTERFACES_SRC_REL:-src/liops-ros-interfaces/navigation/navigation_interfaces}
     image: amr-gc250:latest
     container_name: amr_gc250
     network_mode: host
