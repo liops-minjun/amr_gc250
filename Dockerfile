@@ -1,4 +1,4 @@
-FROM ros:humble-ros-base
+FROM ros:humble
 
 ENV DEBIAN_FRONTEND=noninteractive \
     ROS_DISTRO=humble \

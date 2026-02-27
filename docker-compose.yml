@@ -6,6 +6,7 @@ services:
     image: amr-gc250:latest
     container_name: amr_gc250
     network_mode: host
+    ipc: host
     restart: unless-stopped
     environment:
       ROS_DOMAIN_ID: ${ROS_DOMAIN_ID:-0}
