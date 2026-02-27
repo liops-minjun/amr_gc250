@@ -1,0 +1,12 @@
+.env
+__pycache__/
+*.pyc
+*.pyo
+*.swp
+*.log
+.DS_Store
+
+# ROS/colcon artifacts
+build/
+install/
+log/

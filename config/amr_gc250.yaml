@@ -1,0 +1,89 @@
+/**:
+  ros__parameters:
+    robot_ip: 192.168.0.180
+    robot_port: 10900
+    concert_ip: 192.168.0.134
+    concert_port: 20002
+    map_id: ""
+    login_id: GC250-02
+    login_pwd: ""
+    api_key: 45ca91a197964f9b2c61c48f29b7311405ec2784bf830d2df0114be63c8113c8
+
+move_action_server:
+  ros__parameters:
+    default_waypoint: CNC_Dock_approach
+    move_speed: 1.0
+    move_accel: 0.7
+    move_rspeed: 20.0
+    move_raccel: 40.0
+    move_stop_distance: 0.5
+    move_avoidance: active
+    move_tolerance_radius: 0.5
+    move_tolerance_max_trial: 3
+    move_tolerance_timeout: 10.0
+    move_just_in_goal: false
+    move_seamless: true
+    move_direction: forward
+    move_result_timeout: 300.0
+
+dock_action_server:
+  ros__parameters:
+    default_marker: charge_510
+    default_marker_id: 50
+    default_direction: forward
+    approach_distance: 0.6
+
+    marker_rid: 4
+    marker_z: 0.37
+    marker_rx: -1.5707963267948966
+    marker_ry: 0.0
+    marker_rz: -1.5707963267948966
+
+    barrier_x: -0.2
+    parking_type: Front
+    use_full_format: true
+
+park_action_server:
+  ros__parameters:
+    task_name: Gocart250 Delivery2
+    worker_name: ""
+    default_resource: CNC_01
+    method: station
+    direction: backward
+    move_direction: backward
+    finishing_timeout: -1
+    do_move: true
+    priority: -1
+    title_prefix: park_action
+    request_timeout: 10.0
+    wait_for_idle: true
+    idle_wait_timeout: 600.0
+    idle_poll_interval: 0.1
+    require_non_idle_before_success: true
+
+unpark_action_server:
+  ros__parameters:
+    task_name: Gocart250 Delivery2
+    worker_name: ""
+    default_distance: 0.6
+    default_direction: forward
+    default_adjust_property: true
+    default_finishing_timeout: -1
+    priority: -1
+    title_prefix: unpark_action
+    request_timeout: 10.0
+    wait_for_idle: true
+    idle_wait_timeout: 600.0
+    idle_poll_interval: 0.1
+    require_non_idle_before_success: true
+
+spin_action_server:
+  ros__parameters:
+    default_angle_rad: 3.141592653589793
+    move_speed: 0.2
+    move_accel: 0.1
+    move_rspeed: 0.2
+    move_raccel: 0.1
+    move_stop_distance: 0.0
+    move_avoidance: passive
+    tolerance_radius: 0.05
