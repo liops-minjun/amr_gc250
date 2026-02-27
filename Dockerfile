@@ -10,11 +10,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     python3-colcon-common-extensions \
     python3-vcstool \
     python3-rosdep \
-    python3-websockets \
-    python3-websocket \
+    python3-pip \
     ros-humble-rosidl-default-generators \
     ros-humble-rosidl-default-runtime \
     && rm -rf /var/lib/apt/lists/*
+
+RUN python3 -m pip install --no-cache-dir \
+    websockets \
+    websocket-client
 
 WORKDIR ${ROS_WS}
 RUN mkdir -p src
