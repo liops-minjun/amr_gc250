@@ -37,6 +37,9 @@ GC250 AMR 전용 ROS2 액션 서버 패키지입니다.
 `docker-compose.yml`의 빌드 컨텍스트가 `../..`이기 때문에,
 `amr_gc250`는 반드시 `src/amr_gc250` 경로에 위치해야 합니다.
 
+`navigation_interfaces`가 다른 경로에 있어도 `.env`에서 경로를 지정하면 빌드 가능합니다.
+예: `src/liops-ros-interfaces/navigation`
+
 ---
 
 ## Docker 빠른 시작 (권장)
@@ -54,6 +57,14 @@ cp .env.example .env
 LAUNCH_FILE=amr_gc250.launch.py
 LAUNCH_ARGS=robot_ip:=192.168.0.180 concert_ip:=192.168.0.134 login_id:=GC250-02
 ROS_DOMAIN_ID=0
+AMR_GC250_SRC_REL=src/amr_gc250
+INTERFACES_SRC_REL=src/navigation_interfaces
+```
+
+MOMA-LiOps 같은 레이아웃 예시:
+
+```env
+INTERFACES_SRC_REL=src/liops-ros-interfaces/navigation
 ```
 
 ### 2) 실행
