@@ -34,7 +34,7 @@ GC250 AMR 전용 ROS2 액션 서버 패키지입니다.
     navigation_interfaces/
 ```
 
-`docker-compose.yml`의 빌드 컨텍스트가 `../..`이기 때문에,
+`docker/docker-compose.yml`의 빌드 컨텍스트가 `../../..`이기 때문에,
 `amr_gc250`는 반드시 `src/amr_gc250` 경로에 위치해야 합니다.
 
 `navigation_interfaces`가 다른 경로에 있어도 `.env`에서 경로를 지정하면 빌드 가능합니다.
@@ -48,7 +48,7 @@ GC250 AMR 전용 ROS2 액션 서버 패키지입니다.
 ### 1) 환경변수 파일 준비
 
 ```bash
-cd ~/ros2_ws/src/amr_gc250
+cd ~/ros2_ws/src/amr_gc250/docker
 cp .env.example .env
 ```
 
@@ -71,7 +71,7 @@ INTERFACES_SRC_REL=src/navigation_interfaces
 ### 2) 실행
 
 ```bash
-cd ~/ros2_ws/src/amr_gc250
+cd ~/ros2_ws/src/amr_gc250/docker
 docker compose up --build
 ```
 
@@ -84,8 +84,19 @@ ros2 launch amr_gc250 amr_gc250.launch.py
 ### 3) 종료
 
 ```bash
-cd ~/ros2_ws/src/amr_gc250
+cd ~/ros2_ws/src/amr_gc250/docker
 docker compose down
+```
+
+### 4) 호스트 환경설정 없이 ros2 명령 실행
+
+컨테이너 안에서 `ros2`를 실행하는 래퍼:
+
+```bash
+cd ~/ros2_ws/src/amr_gc250/docker
+./ros2.sh action list
+./ros2.sh action info /navigate_and_park
+./ros2.sh action send_goal /navigate_and_park navigation_interfaces/action/Dock "{marker_name: 'CNC_01'}" --feedback
 ```
 
 ---

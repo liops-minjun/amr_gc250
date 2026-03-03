@@ -1,8 +1,8 @@
 services:
   amr_gc250:
     build:
-      context: ../..
-      dockerfile: src/amr_gc250/Dockerfile
+      context: ../../..
+      dockerfile: src/amr_gc250/docker/Dockerfile
       args:
         AMR_GC250_SRC_REL: ${AMR_GC250_SRC_REL:-src/amr_gc250}
         INTERFACES_SRC_REL: ${INTERFACES_SRC_REL:-src/liops-ros-interfaces/navigation/navigation_interfaces}
@@ -17,7 +17,7 @@ services:
       LAUNCH_FILE: ${LAUNCH_FILE:-amr_gc250.launch.py}
       LAUNCH_ARGS: ${LAUNCH_ARGS:-}
     volumes:
-      - ./config:/ros2_ws/src/amr_gc250/config:rw
+      - ../config:/ros2_ws/src/amr_gc250/config:rw
     stdin_open: true
     tty: true
     command:

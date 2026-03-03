@@ -49,8 +49,7 @@ ros2 launch amr_gc250 amr_gc250.launch.py
 ## 6) 도커 실행 (amr_gc250 서브모듈 기준)
 
 ```bash
-cd ~/factory_system/src/amr_gc250
+cd ~/factory_system/src/amr_gc250/docker
 cp .env.example .env
 docker compose up --build
 ```
-
