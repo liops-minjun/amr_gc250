@@ -8,6 +8,7 @@ GC250 AMR 전용 ROS2 액션 서버 패키지입니다.
 - `/navigate_and_park`
 - `/unpark`
 - `/spin`
+- `/stop`
 
 ---
 
@@ -97,6 +98,7 @@ cd ~/ros2_ws/src/amr_gc250/docker
 ./ros2.sh action list
 ./ros2.sh action info /navigate_and_park
 ./ros2.sh action send_goal /navigate_and_park navigation_interfaces/action/Dock "{marker_name: 'CNC_01'}" --feedback
+./ros2.sh action send_goal /stop navigation_interfaces/action/Stop "{reason: 'operator_stop'}" --feedback
 ```
 
 ---

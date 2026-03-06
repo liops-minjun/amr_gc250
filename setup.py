@@ -21,7 +21,6 @@ setup(
     maintainer_email='minjoon@todo.todo',
     description='FMS Robot Control Action Servers',
     license='Apache-2.0',
-    tests_require=['pytest'],
     entry_points={
         'console_scripts': [
             'move_action_server = amr_gc250.navigate_action_server:main',
@@ -29,6 +28,7 @@ setup(
             'park_action_server = amr_gc250.navigate_and_park_action_server:main',
             'unpark_action_server = amr_gc250.unpark_action_server:main',
             'spin_action_server = amr_gc250.spin_action_server:main',
+            'stop_action_server = amr_gc250.stop_action_server:main',
         ],
     },
 )

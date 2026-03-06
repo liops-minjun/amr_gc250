@@ -144,6 +144,11 @@ def _launch_setup(context, *args, **kwargs):
         'spin_tolerance': 'tolerance_radius',
     }
 
+    stop_mapping = {
+        'stop_action_name': 'action_name',
+        'stop_result_timeout': 'result_timeout',
+    }
+
     common_overrides = _collect_overrides(context, common_mapping)
 
     move_action_server = Node(
@@ -221,12 +226,30 @@ def _launch_setup(context, *args, **kwargs):
         ],
     )
 
+    stop_action_server = Node(
+        package='amr_gc250',
+        executable='stop_action_server',
+        name='stop_action_server',
+        output='screen',
+        parameters=[
+            params_file,
+            _collect_overrides(context, {
+                'robot_ip': 'robot_ip',
+                'robot_port': 'robot_port',
+                'login_id': 'login_id',
+                'login_pwd': 'login_pwd',
+            }),
+            _collect_overrides(context, stop_mapping),
+        ],
+    )
+
     return [
         move_action_server,
         dock_action_server,
         park_action_server,
         unpark_action_server,
         spin_action_server,
+        stop_action_server,
     ]
 
 
@@ -273,6 +296,8 @@ def generate_launch_description():
         'spin_action_name', 'spin_angle_rad', 'spin_speed', 'spin_accel',
         'spin_rspeed', 'spin_raccel', 'spin_stop_distance',
         'spin_avoidance', 'spin_tolerance',
+        # Stop
+        'stop_action_name', 'stop_result_timeout',
     ]
 
     launch_args = [params_file_arg]

@@ -365,7 +365,7 @@ class FMSClient:
         except Exception as e:
             return False, str(e)
 
-    def send_stop_sync(self) -> bool:
+    def send_stop_sync(self, uuid: str = "stop_1") -> bool:
         """Send stop command (synchronous)"""
         if not self.robot_ws:
             return False
@@ -373,12 +373,64 @@ class FMSClient:
         msg = {
             "msg_type": "command",
             "msg_body": {"name": "stop"},
-            "msg_uuid": "stop_1",
+            "msg_uuid": uuid,
             "msg_ver": "1.0"
         }
 
         self.robot_ws.send(json.dumps(msg))
         return True
+
+    def wait_for_stop_result_sync(
+        self,
+        uuid: str = "stop_1",
+        timeout: float = 10.0,
+    ) -> Tuple[bool, str]:
+        """Wait for stop command ack/result (synchronous)."""
+        if not self.robot_ws:
+            return False, "Not connected"
+
+        self.robot_ws.settimeout(timeout)
+
+        got_ack = False
+
+        try:
+            while True:
+                resp = self.robot_ws.recv()
+                data = json.loads(resp)
+                msg_type = data.get("msg_type")
+                msg_uuid = data.get("msg_uuid", "")
+
+                if msg_type == "notice":
+                    continue
+
+                if msg_uuid != uuid:
+                    continue
+
+                body = data.get("msg_body", data)
+                result = body.get("result")
+
+                if msg_type == "ack":
+                    got_ack = True
+                    if result != "success":
+                        error = body.get("error_info", {}) or {}
+                        return False, error.get("description", result or "stop ack failed")
+
+                elif msg_type in ["cmd_result", "result"]:
+                    if result == "success":
+                        return True, "Stop completed"
+                    error = body.get("error_info", {}) or {}
+                    return False, error.get("description", result or "stop failed")
+
+                # Some firmwares may return only ack for stop.
+                if got_ack:
+                    return True, "Stop acknowledged"
+
+        except websocket.WebSocketTimeoutException:
+            if got_ack:
+                return True, "Stop acknowledged (result timeout)"
+            return False, "Stop timeout"
+        except Exception as e:
+            return False, str(e)
 
     def send_dock_sync(
         self,
@@ -552,8 +604,11 @@ class FMSClient:
     async def wait_for_move_result(self, **kwargs) -> Tuple[bool, str]:
         return self.wait_for_move_result_sync(**kwargs)
 
-    async def send_stop(self) -> bool:
-        return self.send_stop_sync()
+    async def send_stop(self, **kwargs) -> bool:
+        return self.send_stop_sync(**kwargs)
+
+    async def wait_for_stop_result(self, **kwargs) -> Tuple[bool, str]:
+        return self.wait_for_stop_result_sync(**kwargs)
 
     async def close_robot(self):
         self.close_robot_sync()

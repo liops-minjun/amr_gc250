@@ -46,6 +46,13 @@ def _as_text(value) -> str:
     return str(value).strip()
 
 
+def _normalize_drive_direction(value, default: str = 'backward') -> str:
+    text = _as_text(value).lower()
+    if text in ('forward', 'backward'):
+        return text
+    return default
+
+
 class ConcertComposeClient:
     def __init__(self, concert_ip: str, concert_port: int, api_key: str, timeout: float):
         self._uri = f'ws://{concert_ip}:{concert_port}'
@@ -203,8 +210,11 @@ class ParkActionServer(Node):
         self.worker_name = worker_name_param if worker_name_param else self.login_id
         self.default_resource = self.get_parameter('default_resource').value
         self.method = self.get_parameter('method').value
-        self.direction = str(self.get_parameter('direction').value)
-        self.move_direction = str(self.get_parameter('move_direction').value)
+        self.direction = _normalize_drive_direction(self.get_parameter('direction').value, 'backward')
+        self.move_direction = _normalize_drive_direction(
+            self.get_parameter('move_direction').value,
+            'backward',
+        )
         self.finishing_timeout = _as_int(self.get_parameter('finishing_timeout').value)
         self.do_move = _as_bool(self.get_parameter('do_move').value)
         self.priority = _as_int(self.get_parameter('priority').value)
