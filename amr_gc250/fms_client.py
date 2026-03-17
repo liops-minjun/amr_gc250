@@ -8,7 +8,8 @@ import websockets
 import websocket  # websocket-client (sync)
 import json
 import sys
-from typing import Optional, Dict, Any, Tuple
+import time
+from typing import Optional, Dict, Any, Tuple, Callable
 
 def debug_log(msg):
     print(f"[FMSClient] {msg}", file=sys.stderr, flush=True)
@@ -617,6 +618,113 @@ class FMSClient:
     # Concert API (Port 20002) - Synchronous
     # ========================================
 
+    @staticmethod
+    def _concert_login_error_text(error: object) -> str:
+        if isinstance(error, dict):
+            code = str(error.get("code", "")).strip()
+            msg = str(error.get("message", "")).strip()
+            if code and msg:
+                return f"{code}: {msg}"
+            if msg:
+                return msg
+            if code:
+                return code
+            return json.dumps(error, ensure_ascii=False)
+        return str(error).strip()
+
+    @staticmethod
+    def _is_transient_concert_login_error(error: object) -> bool:
+        text = FMSClient._concert_login_error_text(error).lower()
+        return (
+            "sas0014" in text
+            or "not found user info" in text
+            or "socket" in text
+            or "timeout" in text
+            or "connection" in text
+        )
+
+    @staticmethod
+    def _is_transient_concert_error(error: object) -> bool:
+        text = FMSClient._concert_login_error_text(error).lower()
+        return (
+            "sas0014" in text
+            or "sas0008" in text
+            or "not found user info" in text
+            or "worker-service error" in text
+            or "socket" in text
+            or "timeout" in text
+            or "connection" in text
+            or "broken pipe" in text
+            or "already closed" in text
+            or "reset by peer" in text
+        )
+
+    def _concert_login_sync(
+        self,
+        ws_factory: Callable[[], websocket.WebSocket],
+        retries: int = 4,
+        retry_delay: float = 0.3,
+    ) -> tuple[bool, Optional[websocket.WebSocket]]:
+        if not self.api_key:
+            debug_log("No api_key!")
+            return False, None
+
+        attempts = max(1, int(retries))
+        last_error = ""
+        ws = None
+        for attempt in range(1, attempts + 1):
+            try:
+                if ws is None:
+                    ws = ws_factory()
+                login_msg = {
+                    "uuid": f"concert_login_{attempt}",
+                    "method": "req_login_api",
+                    "params": {"apikey": self.api_key},
+                    "timestamp": 0
+                }
+                ws.send(json.dumps(login_msg))
+                resp = ws.recv()
+                data = json.loads(resp)
+                if data.get("isSuccess", False):
+                    return True, ws
+
+                error = data.get("error")
+                last_error = self._concert_login_error_text(error)
+                if not self._is_transient_concert_login_error(error):
+                    debug_log(f"Concert login failed: {last_error}")
+                    try:
+                        ws.close()
+                    except Exception:
+                        pass
+                    return False, None
+            except Exception as e:
+                last_error = str(e)
+                if not self._is_transient_concert_login_error(last_error):
+                    debug_log(f"Concert login failed: {last_error}")
+                    try:
+                        if ws is not None:
+                            ws.close()
+                    except Exception:
+                        pass
+                    return False, None
+
+            if attempt < attempts:
+                try:
+                    if ws is not None:
+                        ws.close()
+                except Exception:
+                    pass
+                ws = None
+                time.sleep(retry_delay * attempt)
+
+        try:
+            if ws is not None:
+                ws.close()
+        except Exception:
+            pass
+        debug_log(f"Concert login failed after {attempts} attempts: {last_error}")
+        return False, None
+
     def get_waypoint_pose_sync(
         self,
         waypoint_name: str,
@@ -630,27 +738,12 @@ class FMSClient:
         """
         try:
             debug_log(f"Connecting to Concert (sync): {self.concert_uri}")
-            ws = websocket.create_connection(self.concert_uri, timeout=10)
 
-            # Login
-            if not self.api_key:
-                debug_log("No api_key!")
-                ws.close()
-                return None
-
-            login_msg = {
-                "uuid": "concert_login_1",
-                "method": "req_login_api",
-                "params": {"apikey": self.api_key},
-                "timestamp": 0
-            }
-            ws.send(json.dumps(login_msg))
-            resp = ws.recv()
-            data = json.loads(resp)
-            debug_log(f"Login result: {data.get('isSuccess')}")
-
-            if not data.get("isSuccess", False):
-                ws.close()
+            # Login (with retry)
+            ok, ws = self._concert_login_sync(
+                lambda: websocket.create_connection(self.concert_uri, timeout=10)
+            )
+            if not ok or ws is None:
                 return None
 
             # Get resources
@@ -701,6 +794,45 @@ class FMSClient:
             debug_log(traceback.format_exc())
             return None
 
+    def get_resources_sync(
+        self,
+        map_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        """Get all resources from Concert API (synchronous)."""
+        try:
+            ok, ws = self._concert_login_sync(
+                lambda: websocket.create_connection(self.concert_uri, timeout=10)
+            )
+            if not ok or ws is None:
+                return None
+
+            params = {}
+            if map_id:
+                params["map_id"] = map_id
+
+            req_msg = {
+                "uuid": "get_resources_all",
+                "method": "req_get_resources",
+                "params": params,
+                "timestamp": 0
+            }
+            ws.send(json.dumps(req_msg))
+
+            while True:
+                resp = ws.recv()
+                data = json.loads(resp)
+                if data.get("method") != "res_get_resources":
+                    continue
+                if not data.get("isSuccess", True):
+                    ws.close()
+                    return None
+                payload = data.get("payload") or {}
+                ws.close()
+                return payload
+        except Exception as e:
+            debug_log(f"Get resources failed: {e}")
+            return None
+
     def get_marker_info_sync(
         self,
         marker_name: str,
@@ -717,26 +849,12 @@ class FMSClient:
         """
         try:
             debug_log(f"Getting marker info for: {marker_name}")
-            ws = websocket.create_connection(self.concert_uri, timeout=10)
 
-            # Login
-            if not self.api_key:
-                debug_log("No api_key!")
-                ws.close()
-                return None
-
-            login_msg = {
-                "uuid": "concert_login_marker",
-                "method": "req_login_api",
-                "params": {"apikey": self.api_key},
-                "timestamp": 0
-            }
-            ws.send(json.dumps(login_msg))
-            resp = ws.recv()
-            data = json.loads(resp)
-
-            if not data.get("isSuccess", False):
-                ws.close()
+            # Login (with retry)
+            ok, ws = self._concert_login_sync(
+                lambda: websocket.create_connection(self.concert_uri, timeout=10)
+            )
+            if not ok or ws is None:
                 return None
 
             # Get resources
@@ -791,50 +909,63 @@ class FMSClient:
 
     def get_worker_info_sync(self, worker_name: str) -> Optional[Dict[str, Any]]:
         """Get worker detail information from Concert API (synchronous)."""
-        try:
-            debug_log(f"Getting worker info for: {worker_name}")
-            ws = websocket.create_connection(self.concert_uri, timeout=10)
+        max_attempts = 3
+        last_error = ""
+        for attempt in range(1, max_attempts + 1):
+            ws = None
+            try:
+                debug_log(f"Getting worker info for: {worker_name}")
 
-            if not self.api_key:
-                debug_log("No api_key!")
-                ws.close()
-                return None
+                # Login (with retry)
+                ok, ws = self._concert_login_sync(
+                    lambda: websocket.create_connection(self.concert_uri, timeout=10)
+                )
+                if not ok or ws is None:
+                    last_error = "concert login failed"
+                    if attempt < max_attempts:
+                        time.sleep(0.2 * attempt)
+                        continue
+                    return None
 
-            login_msg = {
-                "uuid": "concert_login_worker",
-                "method": "req_login_api",
-                "params": {"apikey": self.api_key},
-                "timestamp": 0
-            }
-            ws.send(json.dumps(login_msg))
-            resp = ws.recv()
-            data = json.loads(resp)
-            if not data.get("isSuccess", False):
-                ws.close()
-                return None
+                req_msg = {
+                    "uuid": "get_worker_info",
+                    "method": "req_get_worker",
+                    "params": {"name": worker_name},
+                    "timestamp": 0
+                }
+                ws.send(json.dumps(req_msg))
 
-            req_msg = {
-                "uuid": "get_worker_info",
-                "method": "req_get_worker",
-                "params": {"name": worker_name},
-                "timestamp": 0
-            }
-            ws.send(json.dumps(req_msg))
+                while True:
+                    resp = ws.recv()
+                    data = json.loads(resp)
+                    if data.get("method") == "res_get_worker":
+                        if not data.get("isSuccess", False):
+                            last_error = self._concert_login_error_text(data.get("error"))
+                            break
+                        payload = data.get("payload") or {}
+                        if payload:
+                            return payload
+                        last_error = f"worker payload empty: {worker_name}"
+                        break
 
-            while True:
-                resp = ws.recv()
-                data = json.loads(resp)
-                if data.get("method") == "res_get_worker":
-                    ws.close()
-                    if not data.get("isSuccess", False):
-                        return None
-                    return data.get("payload") or {}
+            except Exception as e:
+                last_error = str(e)
+            finally:
+                try:
+                    if ws is not None:
+                        ws.close()
+                except Exception:
+                    pass
 
-        except Exception as e:
-            debug_log(f"Get worker info failed: {e}")
-            import traceback
-            debug_log(traceback.format_exc())
-            return None
+            debug_log(
+                f"Get worker info failed (attempt {attempt}/{max_attempts}): {last_error}"
+            )
+            if attempt < max_attempts and self._is_transient_concert_error(last_error):
+                time.sleep(0.2 * attempt)
+                continue
+            break
+
+        return None
 
     def get_current_map_id_sync(self, worker_name: str) -> Optional[str]:
         """Get current map ID from worker location information."""
@@ -883,6 +1014,13 @@ class FMSClient:
     async def get_current_map_id(self, worker_name: str) -> Optional[str]:
         """Get current map ID from worker location (async wrapper)."""
         return self.get_current_map_id_sync(worker_name)
+
+    async def get_resources(
+        self,
+        map_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        """Get all resources from Concert API (async wrapper)."""
+        return self.get_resources_sync(map_id)
 
     async def close_concert(self):
         """Close concert connection (no-op for sync)"""

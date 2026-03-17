@@ -1,0 +1,78 @@
+services:
+  amr_gc250_agent02:
+    build:
+      context: ../../..
+      dockerfile: src/amr_gc250/docker/Dockerfile
+      args:
+        AMR_GC250_SRC_REL: ${AMR_GC250_SRC_REL:-src/amr_gc250}
+        INTERFACES_SRC_REL: ${INTERFACES_SRC_REL:-src/liops-ros-interfaces/navigation/navigation_interfaces}
+        TEST_ACTIONS_SRC_REL: ${TEST_ACTIONS_SRC_REL:-src/test_actions}
+    image: amr-gc250:latest
+    container_name: amr_gc250_agent02
+    network_mode: host
+    ipc: host
+    restart: unless-stopped
+    environment:
+      ROS_DOMAIN_ID: ${ROS_DOMAIN_ID_AGENT02:-11}
+      RMW_IMPLEMENTATION: ${RMW_IMPLEMENTATION_AGENT02:-rmw_fastrtps_cpp}
+      LAUNCH_FILE: ${LAUNCH_FILE:-amr_gc250.launch.py}
+      LAUNCH_ARGS: ${LAUNCH_ARGS:-params_file:=/ros2_ws/src/amr_gc250/config/amr_gc250_agent02.yaml}
+      ROS_LOCALHOST_ONLY: ${ROS_LOCALHOST_ONLY_AGENT02:-1}
+    volumes:
+      - ../config:/ros2_ws/src/amr_gc250/config:rw
+    stdin_open: true
+    tty: true
+    command:
+      - bash
+      - -lc
+      - |
+        set -euo pipefail
+        ros2 launch amr_gc250 "$${LAUNCH_FILE}" $${LAUNCH_ARGS}
+
+  test_actions_wait_agent02:
+    image: amr-gc250:latest
+    container_name: test_actions_wait_agent02
+    network_mode: host
+    ipc: host
+    restart: unless-stopped
+    depends_on:
+      - amr_gc250_agent02
+    environment:
+      ROS_DOMAIN_ID: ${ROS_DOMAIN_ID_AGENT02:-11}
+      RMW_IMPLEMENTATION: ${RMW_IMPLEMENTATION_AGENT02:-rmw_fastrtps_cpp}
+      ROS_LOCALHOST_ONLY: ${ROS_LOCALHOST_ONLY_AGENT02:-1}
+    command:
+      - bash
+      - -lc
+      - |
+        set -euo pipefail
+        ros2 run test_actions wait_action_server.py
+
+  ros2_robot_agent_agent02:
+    build:
+      context: ../../..
+      dockerfile: src/ros2_robot_agent/Dockerfile
+    image: ros2-robot-agent:latest
+    container_name: ros2_robot_agent_agent02
+    user: "0:0"
+    network_mode: host
+    ipc: host
+    restart: unless-stopped
+    depends_on:
+      - amr_gc250_agent02
+    environment:
+      FLEET_AGENT_CONFIG: /etc/robot_agent/agent.yaml
+      ROS_DOMAIN_ID: ${ROS_DOMAIN_ID_AGENT02:-11}
+      RMW_IMPLEMENTATION: ${RMW_IMPLEMENTATION_AGENT02:-rmw_fastrtps_cpp}
+      ROS_LOCALHOST_ONLY: ${ROS_LOCALHOST_ONLY_AGENT02:-1}
+      ROBOT_AGENT_SERVER_IP: ${ROBOT_AGENT_SERVER_IP:-127.0.0.1}
+      ROBOT_AGENT_SERVER_PORT: ${ROBOT_AGENT_SERVER_PORT:-19444}
+      ROBOT_AGENT_LOG_LEVEL: ${ROBOT_AGENT_LOG_LEVEL:-info}
+      ROBOT_AGENT_ID: ${ROBOT_AGENT_ID:-agent002}
+      ROBOT_AGENT_NAME: ${ROBOT_AGENT_NAME:-agent002}
+      ROBOT_AGENT_STATE_PREFIX: ${ROBOT_AGENT_STATE_PREFIX:-agent002}
+    volumes:
+      - ../../ros2_robot_agent/certs:/etc/robot_agent/certs:ro
+      - ./config/agent_agent02.yaml:/etc/robot_agent/agent.yaml:ro
+    command:
+      - /opt/ros2_ws/install/ros2_robot_agent/lib/ros2_robot_agent/robot_agent_node

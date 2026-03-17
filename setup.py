@@ -29,6 +29,9 @@ setup(
             'unpark_action_server = amr_gc250.unpark_action_server:main',
             'spin_action_server = amr_gc250.spin_action_server:main',
             'stop_action_server = amr_gc250.stop_action_server:main',
+            'worker_state_publisher = amr_gc250.worker_state_publisher:main',
+            'battery_state_publisher = amr_gc250.battery_state_publisher:main',
+            'location_state_publisher = amr_gc250.location_state_publisher:main',
         ],
     },
 )

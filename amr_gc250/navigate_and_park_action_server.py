@@ -7,6 +7,7 @@ It creates a job through Concert API `req_compose_job`, matching UI flow.
 """
 
 import json
+import threading
 import time
 import uuid
 from typing import Dict, Optional
@@ -18,6 +19,7 @@ from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 
 import websocket
+from std_msgs.msg import String
 
 from navigation_interfaces.action import Dock
 
@@ -187,9 +189,18 @@ class ParkActionServer(Node):
         self.declare_parameter('title_prefix', 'park_action')
         self.declare_parameter('request_timeout', 10.0)
         self.declare_parameter('wait_for_idle', True)
+        self.declare_parameter('finish_on_report_success', True)
         self.declare_parameter('idle_wait_timeout', 600.0)
         self.declare_parameter('idle_poll_interval', 0.1)
-        self.declare_parameter('require_non_idle_before_success', True)
+        self.declare_parameter('require_non_idle_before_success', False)
+        self.declare_parameter('worker_state_topic', 'worker_state')
+        self.declare_parameter('worker_state_stale_sec', 3.0)
+        self.declare_parameter('worker_state_wait_timeout', 8.0)
+        self.declare_parameter('location_topic', 'agent_location')
+        self.declare_parameter('location_stale_sec', 5.0)
+        self.declare_parameter('location_wait_timeout', 10.0)
+        self.declare_parameter('location_poll_interval', 0.2)
+        self.declare_parameter('retry_interval', 0.4)
 
         self.concert_ip = self.get_parameter('concert_ip').value
         self.concert_port = _as_int(self.get_parameter('concert_port').value)
@@ -221,11 +232,34 @@ class ParkActionServer(Node):
         self.title_prefix = self.get_parameter('title_prefix').value
         self.request_timeout = float(self.get_parameter('request_timeout').value)
         self.wait_for_idle = _as_bool(self.get_parameter('wait_for_idle').value)
+        self.finish_on_report_success = _as_bool(
+            self.get_parameter('finish_on_report_success').value
+        )
         self.idle_wait_timeout = float(self.get_parameter('idle_wait_timeout').value)
         self.idle_poll_interval = float(self.get_parameter('idle_poll_interval').value)
         self.require_non_idle_before_success = _as_bool(
             self.get_parameter('require_non_idle_before_success').value
         )
+        self.worker_state_topic = _as_text(self.get_parameter('worker_state_topic').value) or 'worker_state'
+        self.worker_state_stale_sec = float(self.get_parameter('worker_state_stale_sec').value)
+        if self.worker_state_stale_sec <= 0.0:
+            self.worker_state_stale_sec = 3.0
+        self.worker_state_wait_timeout = float(self.get_parameter('worker_state_wait_timeout').value)
+        if self.worker_state_wait_timeout <= 0.0:
+            self.worker_state_wait_timeout = 8.0
+        self.location_topic = _as_text(self.get_parameter('location_topic').value) or 'agent_location'
+        self.location_stale_sec = float(self.get_parameter('location_stale_sec').value)
+        if self.location_stale_sec <= 0.0:
+            self.location_stale_sec = 5.0
+        self.location_wait_timeout = float(self.get_parameter('location_wait_timeout').value)
+        if self.location_wait_timeout <= 0.0:
+            self.location_wait_timeout = 10.0
+        self.location_poll_interval = float(self.get_parameter('location_poll_interval').value)
+        if self.location_poll_interval <= 0.0:
+            self.location_poll_interval = 0.2
+        self.retry_interval = float(self.get_parameter('retry_interval').value)
+        if self.retry_interval <= 0.0:
+            self.retry_interval = 0.4
 
         self._action_server = ActionServer(
             self,
@@ -235,6 +269,26 @@ class ParkActionServer(Node):
             goal_callback=self.goal_callback,
             cancel_callback=self.cancel_callback,
             callback_group=ReentrantCallbackGroup(),
+        )
+        self._worker_state_lock = threading.Lock()
+        self._worker_state_event = threading.Event()
+        self._latest_worker_payload: Optional[Dict] = None
+        self._latest_worker_stamp: float = 0.0
+        self._worker_state_sub = self.create_subscription(
+            String,
+            self.worker_state_topic,
+            self._on_worker_state,
+            10,
+        )
+        self._location_lock = threading.Lock()
+        self._location_event = threading.Event()
+        self._latest_location_name: str = ''
+        self._latest_location_stamp: float = 0.0
+        self._location_sub = self.create_subscription(
+            String,
+            self.location_topic,
+            self._on_location_state,
+            10,
         )
 
         self.get_logger().info(
@@ -246,8 +300,16 @@ class ParkActionServer(Node):
             f'resource={self.default_resource}, method={self.method}, '
             f'direction={self.direction}, move_direction={self.move_direction}, '
             f'finishing_timeout={self.finishing_timeout}, do_move={self.do_move}, '
-            f'wait_for_idle={self.wait_for_idle}, idle_wait_timeout={self.idle_wait_timeout}s, '
-            f'require_non_idle_before_success={self.require_non_idle_before_success}'
+            f'wait_for_idle={self.wait_for_idle}, finish_on_report_success={self.finish_on_report_success}, '
+            f'idle_wait_timeout={self.idle_wait_timeout}s, '
+            f'require_non_idle_before_success={self.require_non_idle_before_success}, '
+            f'worker_state_topic={self.worker_state_topic}, '
+            f'worker_state_stale_sec={self.worker_state_stale_sec}, '
+            f'worker_state_wait_timeout={self.worker_state_wait_timeout}, '
+            f'location_topic={self.location_topic}, '
+            f'location_stale_sec={self.location_stale_sec}, '
+            f'location_wait_timeout={self.location_wait_timeout}, '
+            f'retry_interval={self.retry_interval}'
         )
 
     def goal_callback(self, goal_request):
@@ -310,7 +372,184 @@ class ParkActionServer(Node):
     @staticmethod
     def _is_report_failure(status: str) -> bool:
         normalized = str(status).strip().lower()
-        return normalized in ('cancelled', 'aborted', 'failed', 'failure')
+        return normalized in ('cancel', 'canceled', 'cancelled', 'abort', 'aborted', 'fail', 'failed', 'failure', 'error')
+
+    @staticmethod
+    def _extract_report_status(report_payload: Dict) -> str:
+        if isinstance(report_payload, dict):
+            result_obj = report_payload.get('result')
+            if isinstance(result_obj, dict):
+                nested = _as_text(result_obj.get('status')).lower()
+                if nested:
+                    return nested
+            return _as_text(report_payload.get('status')).lower()
+        return ''
+
+    @staticmethod
+    def _normalize_name(value: str) -> str:
+        text = _as_text(value).lower()
+        return ''.join(ch for ch in text if ch.isalnum())
+
+    def _on_worker_state(self, msg: String) -> None:
+        try:
+            data = json.loads(msg.data)
+        except Exception:
+            return
+        if not isinstance(data, dict):
+            return
+        payload = data.get('payload')
+        if not isinstance(payload, dict):
+            return
+
+        worker_name = _as_text(data.get('worker_name'))
+        login_id = _as_text(data.get('login_id'))
+        expected = {_as_text(self.worker_name), _as_text(self.login_id)}
+        if worker_name and expected and worker_name not in expected:
+            return
+        if login_id and expected and login_id not in expected:
+            return
+
+        with self._worker_state_lock:
+            self._latest_worker_payload = payload
+            self._latest_worker_stamp = time.time()
+        self._worker_state_event.set()
+
+    def _on_location_state(self, msg: String) -> None:
+        location_name = _as_text(msg.data)
+        if not location_name:
+            return
+        with self._location_lock:
+            self._latest_location_name = location_name
+            self._latest_location_stamp = time.time()
+        self._location_event.set()
+
+    def _get_topic_worker_payload(self, max_age_sec: Optional[float] = None) -> Optional[Dict]:
+        with self._worker_state_lock:
+            payload = self._latest_worker_payload
+            stamp = self._latest_worker_stamp
+        if not isinstance(payload, dict):
+            return None
+        if max_age_sec is not None and max_age_sec > 0.0:
+            if (time.time() - stamp) > max_age_sec:
+                return None
+        return dict(payload)
+
+    def _wait_topic_worker_payload(self, timeout_sec: float) -> Optional[Dict]:
+        deadline = time.time() + max(0.1, timeout_sec)
+        while rclpy.ok() and time.time() < deadline:
+            payload = self._get_topic_worker_payload(max_age_sec=self.worker_state_stale_sec)
+            if payload:
+                return payload
+            remain = max(0.01, deadline - time.time())
+            self._worker_state_event.wait(timeout=min(0.2, remain))
+            self._worker_state_event.clear()
+        return None
+
+    def _get_topic_location(self, max_age_sec: Optional[float] = None) -> Optional[str]:
+        with self._location_lock:
+            location_name = self._latest_location_name
+            stamp = self._latest_location_stamp
+        if not location_name:
+            return None
+        if max_age_sec is not None and max_age_sec > 0.0:
+            if (time.time() - stamp) > max_age_sec:
+                return None
+        return location_name
+
+    def _ensure_target_location(
+        self,
+        goal_handle,
+        feedback: Dock.Feedback,
+        expected_name: str,
+        progress_floor: float = 0.9,
+    ) -> Optional[str]:
+        expected = _as_text(expected_name)
+        if not expected:
+            return None
+        expected_norm = self._normalize_name(expected)
+        if not expected_norm:
+            return None
+
+        deadline = time.time() + self.location_wait_timeout
+        last_location = ''
+        while rclpy.ok() and time.time() < deadline:
+            if goal_handle.is_cancel_requested:
+                return 'Cancelled'
+            current = self._get_topic_location(max_age_sec=self.location_stale_sec)
+            if current:
+                last_location = current
+                if self._normalize_name(current) == expected_norm:
+                    return None
+            feedback.status = (
+                f'Verifying final location (expected={expected}, current={last_location or "-"})'
+            )
+            elapsed = max(0.0, time.time() - (deadline - self.location_wait_timeout))
+            ratio = min(elapsed / max(self.location_wait_timeout, 0.1), 1.0)
+            feedback.progress = progress_floor + (0.09 * ratio)
+            goal_handle.publish_feedback(feedback)
+            remain = max(0.01, deadline - time.time())
+            self._location_event.wait(timeout=min(self.location_poll_interval, remain))
+            self._location_event.clear()
+
+        if last_location:
+            return (
+                f'Park finished but location mismatch: expected={expected}, current={last_location}'
+            )
+        return (
+            f'Park finished but no fresh location from topic "{self.location_topic}"'
+        )
+
+    def _retry_until_success(
+        self,
+        label: str,
+        callback,
+        goal_handle,
+        feedback: Dock.Feedback,
+        progress: float,
+        reconnect_client: Optional[ConcertComposeClient] = None,
+        reconnect_label: str = '',
+    ):
+        attempt = 0
+        while rclpy.ok():
+            if goal_handle.is_cancel_requested:
+                raise RuntimeError('Cancelled')
+            attempt += 1
+            try:
+                return callback()
+            except Exception as exc:
+                if attempt == 1 or attempt % 5 == 0:
+                    self.get_logger().warning(f'{label} retry#{attempt}: {exc}')
+                if reconnect_client is not None:
+                    self._reconnect_client_once(
+                        reconnect_client,
+                        reconnect_label or f'{label} retry',
+                    )
+                feedback.status = f'{label} retry#{attempt}'
+                feedback.progress = progress
+                goal_handle.publish_feedback(feedback)
+                time.sleep(self.retry_interval)
+        raise RuntimeError(f'{label} interrupted')
+
+    def _reconnect_client_once(self, client: ConcertComposeClient, label: str) -> None:
+        try:
+            client.close()
+        except Exception:
+            pass
+        try:
+            client.connect()
+            client.login()
+            self.get_logger().warning(f'{label}: websocket reconnected')
+        except Exception as exc:
+            self.get_logger().warning(f'{label}: reconnect failed: {exc}')
+
+    @staticmethod
+    def _connect_and_login_once(client: ConcertComposeClient) -> None:
+        try:
+            client.close()
+        except Exception:
+            pass
+        client.connect()
+        client.login()
 
     async def execute_callback(self, goal_handle):
         result = Dock.Result()
@@ -341,16 +580,63 @@ class ParkActionServer(Node):
             feedback.progress = 0.1
             goal_handle.publish_feedback(feedback)
 
-            client.connect()
-            client.login()
+            self._retry_until_success(
+                'connect/login',
+                lambda: self._connect_and_login_once(client),
+                goal_handle,
+                feedback,
+                0.16,
+            )
 
             feedback.status = 'Resolving worker/resource/task'
             feedback.progress = 0.3
             goal_handle.publish_feedback(feedback)
 
-            worker_id = client.get_worker_id(self.worker_name)
-            resource_id = client.get_resource_id(resource_name)
-            task_payload = client.get_task(self.task_name)
+            worker_payload = self._wait_topic_worker_payload(self.worker_state_wait_timeout)
+            if not worker_payload:
+                worker_payload = self._retry_until_success(
+                    'req_get_worker',
+                    lambda: client.get_worker(self.worker_name),
+                    goal_handle,
+                    feedback,
+                    0.3,
+                    reconnect_client=client,
+                    reconnect_label='park req_get_worker retry',
+                )
+            worker_id = worker_payload.get('id') or worker_payload.get('_id')
+            if not worker_id:
+                worker_payload = self._retry_until_success(
+                    'req_get_worker',
+                    lambda: client.get_worker(self.worker_name),
+                    goal_handle,
+                    feedback,
+                    0.3,
+                    reconnect_client=client,
+                    reconnect_label='park req_get_worker retry',
+                )
+                worker_id = worker_payload.get('id') or worker_payload.get('_id')
+            if not worker_id:
+                raise RuntimeError(f'Worker not found: {self.worker_name}')
+            worker_id = str(worker_id)
+
+            resource_id = self._retry_until_success(
+                'req_get_resource',
+                lambda: client.get_resource_id(resource_name),
+                goal_handle,
+                feedback,
+                0.34,
+                reconnect_client=client,
+                reconnect_label='park req_get_resource retry',
+            )
+            task_payload = self._retry_until_success(
+                'req_get_task',
+                lambda: client.get_task(self.task_name),
+                goal_handle,
+                feedback,
+                0.38,
+                reconnect_client=client,
+                reconnect_label='park req_get_task retry',
+            )
             park_action = self._pick_park_action(task_payload)
             park_arg_defaults = self._extract_action_arg_defaults(park_action)
             park_success_message = self._resolve_action_message(
@@ -416,15 +702,23 @@ class ParkActionServer(Node):
             feedback.progress = 0.6
             goal_handle.publish_feedback(feedback)
 
-            compose_resp = client.compose_job(make_compose_params(final_args))
-            if not compose_resp.get('isSuccess', False):
-                error = compose_resp.get('error') or {}
-                message = error.get('message') or str(error) or 'req_compose_job failed'
-                result.success = False
-                result.message = message
-                goal_handle.abort()
-                self.get_logger().error(f'Compose failed: {message}')
-                return result
+            def _compose_once():
+                compose_resp_local = client.compose_job(make_compose_params(final_args))
+                if not compose_resp_local.get('isSuccess', False):
+                    error = compose_resp_local.get('error') or {}
+                    message = error.get('message') or str(error) or 'req_compose_job failed'
+                    raise RuntimeError(message)
+                return compose_resp_local
+
+            compose_resp = self._retry_until_success(
+                'req_compose_job',
+                _compose_once,
+                goal_handle,
+                feedback,
+                0.6,
+                reconnect_client=client,
+                reconnect_label='park compose retry',
+            )
 
             self.get_logger().info(f'Compose success. used_args={final_args}')
 
@@ -464,9 +758,20 @@ class ParkActionServer(Node):
 
                     try:
                         report_payload = client.get_report(str(report_id))
-                        last_report_status = str(report_payload.get('status', '')).strip().lower()
+                        last_report_status = self._extract_report_status(report_payload)
 
                         if self._is_report_success(last_report_status):
+                            location_error = self._ensure_target_location(
+                                goal_handle,
+                                feedback,
+                                resource_name,
+                            )
+                            if location_error:
+                                result.success = False
+                                result.message = location_error
+                                goal_handle.abort()
+                                self.get_logger().error(result.message)
+                                return result
                             result.success = True
                             result.message = park_success_message or (
                                 f'{compose_message}, report finished (status={last_report_status})'
@@ -500,6 +805,7 @@ class ParkActionServer(Node):
                         goal_handle.publish_feedback(feedback)
                     except Exception as poll_exc:
                         last_poll_error = str(poll_exc)
+                        self._reconnect_client_once(client, 'park report polling')
                         feedback.status = (
                             f'Waiting report completion (poll error: {last_poll_error})'
                         )
@@ -542,7 +848,19 @@ class ParkActionServer(Node):
                     return result
 
                 try:
-                    worker_payload = client.get_worker(self.worker_name)
+                    worker_payload = self._get_topic_worker_payload(max_age_sec=self.worker_state_stale_sec)
+                    source = 'topic'
+                    if not worker_payload:
+                        worker_payload = self._retry_until_success(
+                            'req_get_worker',
+                            lambda: client.get_worker(self.worker_name),
+                            goal_handle,
+                            feedback,
+                            0.82,
+                            reconnect_client=client,
+                            reconnect_label='park worker-idle retry',
+                        )
+                        source = 'api'
                     last_status = str(worker_payload.get('status', '')).strip().lower()
                     last_status_p = str(worker_payload.get('status_p', '')).strip().lower()
                     is_idle = self._is_idle_worker(worker_payload)
@@ -553,6 +871,17 @@ class ParkActionServer(Node):
                         (not self.require_non_idle_before_success) or seen_non_idle
                     )
                     if can_complete:
+                        location_error = self._ensure_target_location(
+                            goal_handle,
+                            feedback,
+                            resource_name,
+                        )
+                        if location_error:
+                            result.success = False
+                            result.message = location_error
+                            goal_handle.abort()
+                            self.get_logger().error(result.message)
+                            return result
                         result.success = True
                         result.message = park_success_message or f'{compose_message}, worker is idle'
                         feedback.status = 'Worker idle'
@@ -565,12 +894,12 @@ class ParkActionServer(Node):
                     if is_idle and self.require_non_idle_before_success and not seen_non_idle:
                         feedback.status = (
                             f'Waiting job start (still idle: status={last_status or "-"}, '
-                            f'status_p={last_status_p or "-"})'
+                            f'status_p={last_status_p or "-"}, source={source})'
                         )
                     else:
                         feedback.status = (
                             f'Waiting worker idle (status={last_status or "-"}, '
-                            f'status_p={last_status_p or "-"})'
+                            f'status_p={last_status_p or "-"}, source={source})'
                         )
                     elapsed = time.time() - wait_start
                     if self.idle_wait_timeout > 0.0:
@@ -581,6 +910,7 @@ class ParkActionServer(Node):
                     goal_handle.publish_feedback(feedback)
                 except Exception as poll_exc:
                     last_poll_error = str(poll_exc)
+                    self._reconnect_client_once(client, 'park worker polling')
                     feedback.status = f'Waiting worker idle (poll error: {last_poll_error})'
                     goal_handle.publish_feedback(feedback)
 

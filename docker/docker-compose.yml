@@ -15,7 +15,7 @@ services:
       ROS_DOMAIN_ID: ${ROS_DOMAIN_ID:-0}
       RMW_IMPLEMENTATION: ${RMW_IMPLEMENTATION:-rmw_fastrtps_cpp}
       LAUNCH_FILE: ${LAUNCH_FILE:-amr_gc250.launch.py}
-      LAUNCH_ARGS: ${LAUNCH_ARGS:-}
+      LAUNCH_ARGS: ${LAUNCH_ARGS:-params_file:=/ros2_ws/src/amr_gc250/config/amr_gc250_agent02.yaml}
     volumes:
       - ../config:/ros2_ws/src/amr_gc250/config:rw
     stdin_open: true

@@ -11,6 +11,8 @@
 
   <depend>rclpy</depend>
   <depend>navigation_interfaces</depend>
+  <depend>sensor_msgs</depend>
+  <depend>std_msgs</depend>
 
   <exec_depend>python3-websockets</exec_depend>
 

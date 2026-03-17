@@ -8,10 +8,11 @@
     login_id: GC250-02
     login_pwd: ""
     api_key: 45ca91a197964f9b2c61c48f29b7311405ec2784bf830d2df0114be63c8113c8
-    task_name: Gocart250 Delivery
 
 move_action_server:
   ros__parameters:
+    task_name: MOMA_liops
+    worker_name: ""
     default_waypoint: CNC_Dock_approach
     move_speed: 1.0
     move_accel: 0.7
@@ -26,23 +27,43 @@ move_action_server:
     move_seamless: true
     move_direction: forward
     move_result_timeout: 300.0
+    priority: -1
+    title_prefix: move_action
+    request_timeout: 10.0
+    wait_for_idle: true
+    finish_on_report_success: true
+    idle_wait_timeout: 600.0
+    idle_poll_interval: 0.1
+    require_non_idle_before_success: false
+    worker_state_topic: worker_state
+    worker_state_stale_sec: 3.0
+    worker_state_wait_timeout: 8.0
+    retry_interval: 0.4
 
 dock_action_server:
   ros__parameters:
+    task_name: MOMA_liops
+    worker_name: ""
     default_marker: charge_510
-    default_marker_id: 50
-    default_direction: forward
-    approach_distance: 0.6
-
-    marker_rid: 4
-    marker_z: 0.37
-    marker_rx: -1.5707963267948966
-    marker_ry: 0.0
-    marker_rz: -1.5707963267948966
-
-    barrier_x: -0.2
-    parking_type: Front
-    use_full_format: true
+    method: marker
+    direction: forward
+    move_direction: forward
+    charge_switch: true
+    finishing_timeout: -1
+    do_move: true
+    working_percent: -1
+    priority: -1
+    title_prefix: dock_action
+    request_timeout: 10.0
+    wait_for_idle: true
+    finish_on_report_success: true
+    idle_wait_timeout: 600.0
+    idle_poll_interval: 0.1
+    require_non_idle_before_success: false
+    worker_state_topic: worker_state
+    worker_state_stale_sec: 3.0
+    worker_state_wait_timeout: 8.0
+    retry_interval: 0.4
 
 park_action_server:
   ros__parameters:
@@ -57,9 +78,17 @@ park_action_server:
     title_prefix: park_action
     request_timeout: 10.0
     wait_for_idle: true
+    finish_on_report_success: true
     idle_wait_timeout: 600.0
     idle_poll_interval: 0.1
-    require_non_idle_before_success: true
+    require_non_idle_before_success: false
+    worker_state_topic: worker_state
+    worker_state_wait_timeout: 15.0
+    worker_state_stale_sec: 5.0
+    worker_state_allow_api_fallback: false
+    compose_retry_interval: 1.0
+    compose_retry_timeout: 120.0
+    compose_retry_max_attempts: 0
 
 unpark_action_server:
   ros__parameters:
@@ -72,9 +101,17 @@ unpark_action_server:
     title_prefix: unpark_action
     request_timeout: 10.0
     wait_for_idle: true
+    finish_on_report_success: true
     idle_wait_timeout: 600.0
     idle_poll_interval: 0.1
-    require_non_idle_before_success: true
+    require_non_idle_before_success: false
+    worker_state_topic: worker_state
+    worker_state_wait_timeout: 15.0
+    worker_state_stale_sec: 5.0
+    worker_state_allow_api_fallback: false
+    compose_retry_interval: 1.0
+    compose_retry_timeout: 120.0
+    compose_retry_max_attempts: 0
 
 spin_action_server:
   ros__parameters:
@@ -86,3 +123,35 @@ spin_action_server:
     move_stop_distance: 0.0
     move_avoidance: passive
     tolerance_radius: 0.05
+
+stop_action_server:
+  ros__parameters:
+    result_timeout: 10.0
+
+worker_state_publisher:
+  ros__parameters:
+    worker_name: ""
+    topic_name: worker_state
+    poll_interval: 0.7
+
+battery_state_publisher:
+  ros__parameters:
+    worker_name: ""
+    topic_name: battery_state
+    poll_interval: 2.0
+    worker_state_topic: worker_state
+    worker_state_max_age_sec: 5.0
+    allow_api_fallback: false
+
+location_state_publisher:
+  ros__parameters:
+    worker_name: ""
+    topic_name: agent_location
+    poll_interval: 1.0
+    nearest_max_distance: 1.0
+    resource_refresh_sec: 30.0
+    resource_types: "Marker,Location"
+    default_location: "none"
+    worker_state_topic: worker_state
+    worker_state_max_age_sec: 5.0
+    allow_api_fallback: false

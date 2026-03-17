@@ -37,12 +37,14 @@ RUN mkdir -p src
 # Source paths are configurable from docker-compose build args.
 ARG AMR_GC250_SRC_REL=src/amr_gc250
 ARG INTERFACES_SRC_REL=src/navigation_interfaces
+ARG TEST_ACTIONS_SRC_REL=src/test_actions
 
 COPY ${INTERFACES_SRC_REL} ${ROS_WS}/src/navigation_interfaces
 COPY ${AMR_GC250_SRC_REL} ${ROS_WS}/src/amr_gc250
+COPY ${TEST_ACTIONS_SRC_REL} ${ROS_WS}/src/test_actions
 
 RUN source /opt/ros/${ROS_DISTRO}/setup.bash \
-    && colcon build --packages-select navigation_interfaces amr_gc250 --symlink-install
+    && colcon build --packages-select navigation_interfaces amr_gc250 test_actions --symlink-install
 
 COPY ${AMR_GC250_SRC_REL}/docker/entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh

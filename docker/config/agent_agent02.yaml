@@ -1,0 +1,59 @@
+# Agent02 config for local multi-agent simulation
+
+agent:
+  id: "${ROBOT_AGENT_ID:-agent002}"
+  name: "${ROBOT_AGENT_NAME:-agent002}"
+  use_server_assigned_id: false
+
+server:
+  url: "http://${ROBOT_AGENT_SERVER_IP:-127.0.0.1}:18081"
+  quic:
+    server_address: "${ROBOT_AGENT_SERVER_IP:-127.0.0.1}"
+    server_port: ${ROBOT_AGENT_SERVER_PORT:-19444}
+    alpn: "robot-agent-raw"
+    ca_cert: "/etc/robot_agent/certs/ca.crt"
+    client_cert: "/etc/robot_agent/certs/agent.crt"
+    client_key: "/etc/robot_agent/certs/agent.key"
+    idle_timeout_ms: 30000
+    keepalive_interval_ms: 10000
+    handshake_timeout_ms: 10000
+    max_bidi_streams: 1000
+    max_uni_streams: 100
+    enable_0rtt: true
+    enable_datagrams: true
+
+communication:
+  heartbeat_interval_ms: 100
+  command_timeout_sec: 30
+
+execution:
+  action_default_timeout_sec: 120.0
+  precondition_check_interval_ms: 100
+  max_concurrent_per_robot: 1
+
+storage:
+  behavior_trees_path: "/tmp/robot_agent/graphs"
+  state_definitions_path: "/tmp/robot_agent/state_definitions"
+  state_persistence_path: "/tmp/robot_agent/state"
+  message_queue_path: "/tmp/robot_agent/queue"
+  agent_id_path: "/tmp/robot_agent/agent_id"
+  enable_state_persistence: false
+  enable_message_persistence: false
+
+ros:
+  node_name: "robot_agent"
+  use_intra_process: true
+  executor_thread_count: 2
+
+logging:
+  level: "${ROBOT_AGENT_LOG_LEVEL:-info}"
+  file: ""
+  console: true
+  include_timestamp: true
+
+planning_state:
+  enabled: true
+  variable_prefix: "${ROBOT_AGENT_STATE_PREFIX:-agent002}"
+  battery_low_threshold: 30.0
+  update_interval_ms: 1000
+  location_default: "none"

@@ -1,70 +1,213 @@
 #!/usr/bin/env python3
 """
-Dock Action Server - Dock to charging station
+Dock Action Server (Compose Job mode)
 
-1. Concert API에서 충전기 웨이포인트 좌표 조회
-2. approach_distance만큼 후방에 접근점 계산
-3. 접근점으로 이동 (simple move)
-4. dock 명령 전송 (전진, 마커인식, 정밀도킹, 충전시작)
+- Concert req_compose_job로 dock instruction 전송
+- report/worker 상태를 폴링해 Action 완료 판정
+- 모든 요청 실패 시 소켓 재생성(connect/login) 후 재시도
 """
 
-import math
+import json
+import threading
+import time
+import uuid
+from typing import Dict, Optional
+
 import rclpy
-from rclpy.node import Node
 from rclpy.action import ActionServer, CancelResponse, GoalResponse
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
+from rclpy.node import Node
+
+import websocket
+from std_msgs.msg import String
 
 from navigation_interfaces.action import Dock
-from amr_gc250.fms_client import FMSClient
 
-from typing import Optional
+
+def _as_bool(value) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in ('1', 'true', 'yes', 'y', 'on')
+    return bool(value)
+
+
+def _as_int(value) -> int:
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    return int(str(value).strip())
+
+
+def _as_text(value) -> str:
+    if value is None:
+        return ''
+    if isinstance(value, str):
+        return value.strip()
+    return str(value).strip()
+
+
+def _normalize_drive_direction(value, default: str = 'forward') -> str:
+    text = _as_text(value).lower()
+    if text in ('forward', 'backward'):
+        return text
+    return default
+
+
+class ConcertComposeClient:
+    def __init__(self, concert_ip: str, concert_port: int, api_key: str, timeout: float):
+        self._uri = f'ws://{concert_ip}:{concert_port}'
+        self._api_key = api_key
+        self._timeout = timeout
+        self._ws = None
+
+    def connect(self) -> None:
+        self._ws = websocket.create_connection(self._uri, timeout=self._timeout)
+        self._ws.settimeout(self._timeout)
+
+    def close(self) -> None:
+        if self._ws is not None:
+            self._ws.close()
+            self._ws = None
+
+    def _request(self, method: str, params: Optional[Dict] = None, timeout: Optional[float] = None) -> Dict:
+        if self._ws is None:
+            raise RuntimeError('Concert websocket not connected')
+
+        request_uuid = str(uuid.uuid4())
+        message = {
+            'uuid': request_uuid,
+            'method': method,
+            'params': params or {},
+            'timestamp': 0,
+        }
+        self._ws.send(json.dumps(message))
+
+        deadline = time.time() + (timeout if timeout is not None else self._timeout)
+        while time.time() < deadline:
+            remaining = max(0.1, deadline - time.time())
+            self._ws.settimeout(remaining)
+            raw = self._ws.recv()
+            try:
+                data = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if data.get('uuid') == request_uuid:
+                return data
+
+        raise TimeoutError(f'Timeout waiting response for {method}')
+
+    def login(self) -> None:
+        if not self._api_key:
+            raise RuntimeError('api_key is empty')
+
+        resp = self._request('req_login_api', {'apikey': self._api_key}, timeout=10.0)
+        if not resp.get('isSuccess', False):
+            raise RuntimeError(f"req_login_api failed: {resp.get('error')}")
+
+    def get_worker(self, worker_name: str) -> Dict:
+        resp = self._request('req_get_worker', {'name': worker_name}, timeout=10.0)
+        if not resp.get('isSuccess', False):
+            raise RuntimeError(f"req_get_worker failed: {resp.get('error')}")
+        payload = resp.get('payload') or {}
+        if not payload:
+            raise RuntimeError(f'Worker not found: {worker_name}')
+        return payload
+
+    def get_resource_id(self, resource_name: str) -> str:
+        resp = self._request('req_get_resource', {'name': resource_name}, timeout=10.0)
+        if not resp.get('isSuccess', False):
+            raise RuntimeError(f"req_get_resource failed: {resp.get('error')}")
+
+        payload = resp.get('payload') or {}
+        resource_id = payload.get('id') or payload.get('_id')
+        if not resource_id:
+            raise RuntimeError(f'Resource not found: {resource_name}')
+        return str(resource_id)
+
+    def get_task(self, task_name: str) -> Dict:
+        resp = self._request('req_get_task', {'name': task_name}, timeout=10.0)
+        if resp.get('isSuccess', False):
+            payload = resp.get('payload') or {}
+            if payload:
+                return payload
+
+        resp2 = self._request('req_get_tasks', {'detail': True}, timeout=10.0)
+        if not resp2.get('isSuccess', False):
+            raise RuntimeError(
+                f"req_get_task/req_get_tasks failed: {resp.get('error')} / {resp2.get('error')}"
+            )
+
+        for task in (resp2.get('payload') or []):
+            if task.get('name') == task_name:
+                return task
+
+        raise RuntimeError(f'Task not found: {task_name}')
+
+    def compose_job(self, params: Dict) -> Dict:
+        return self._request('req_compose_job', params, timeout=15.0)
+
+    def get_report(self, report_id: str) -> Dict:
+        resp = self._request('req_get_report', {'id': report_id}, timeout=10.0)
+        if not resp.get('isSuccess', False):
+            raise RuntimeError(f"req_get_report failed: {resp.get('error')}")
+        payload = resp.get('payload') or {}
+        if not payload:
+            raise RuntimeError(f'Report not found: {report_id}')
+        return payload
 
 
 class DockActionServer(Node):
-
     def __init__(self):
         super().__init__('dock_action_server')
 
-        # Common parameters
+        # Common parameters (launch/config compatibility)
         self.declare_parameter('robot_ip', '192.168.0.181')
         self.declare_parameter('robot_port', 10900)
         self.declare_parameter('concert_ip', '192.168.0.134')
         self.declare_parameter('concert_port', 20002)
         self.declare_parameter('map_id', '')
-        self.declare_parameter('login_id', 'Gocart250_v3_10')
+        self.declare_parameter('login_id', 'GC250-02')
         self.declare_parameter('login_pwd', '')
         self.declare_parameter('api_key', '')
         self.declare_parameter('action_name', '')
 
-        # Charger waypoint & approach
+        # Compose-job parameters
+        self.declare_parameter('task_name', 'MOMA_liops')
+        self.declare_parameter('worker_name', '')
         self.declare_parameter('default_marker', 'charge_510')
-        self.declare_parameter('default_marker_id', 36)
-        self.declare_parameter('default_direction', 'forward')
-        self.declare_parameter('approach_distance', 0.6)
+        self.declare_parameter('method', 'marker')
+        self.declare_parameter('direction', 'forward')
+        self.declare_parameter('move_direction', 'forward')
+        self.declare_parameter('charge_switch', True)
+        self.declare_parameter('finishing_timeout', -1)
+        self.declare_parameter('do_move', True)
+        self.declare_parameter('working_percent', -1)
+        self.declare_parameter('priority', -1)
+        self.declare_parameter('title_prefix', 'dock_action')
+        self.declare_parameter('request_timeout', 10.0)
+        self.declare_parameter('wait_for_idle', True)
+        self.declare_parameter('finish_on_report_success', True)
+        self.declare_parameter('idle_wait_timeout', 600.0)
+        self.declare_parameter('idle_poll_interval', 0.1)
+        self.declare_parameter('require_non_idle_before_success', False)
+        self.declare_parameter('worker_state_topic', 'worker_state')
+        self.declare_parameter('worker_state_stale_sec', 3.0)
+        self.declare_parameter('worker_state_wait_timeout', 8.0)
+        self.declare_parameter('location_topic', 'agent_location')
+        self.declare_parameter('location_stale_sec', 5.0)
+        self.declare_parameter('location_wait_timeout', 10.0)
+        self.declare_parameter('location_poll_interval', 0.2)
+        self.declare_parameter('retry_interval', 0.4)
 
-        # Marker geometry (charger marker physical properties)
-        self.declare_parameter('marker_rid', 4)
-        self.declare_parameter('marker_z', 0.37)
-        self.declare_parameter('marker_rx', -1.5707963267948966)
-        self.declare_parameter('marker_ry', 0.0)
-        self.declare_parameter('marker_rz', -1.5707963267948966)
-
-        # Dock behavior
-        self.declare_parameter('barrier_x', -0.2)
-        self.declare_parameter('parking_type', 'Front')
-        self.declare_parameter('use_full_format', True)
-
-        # Get parameters
-        self.robot_ip = self.get_parameter('robot_ip').value
-        self.robot_port = self.get_parameter('robot_port').value
         self.concert_ip = self.get_parameter('concert_ip').value
-        self.concert_port = self.get_parameter('concert_port').value
-        self.map_id = str(self.get_parameter('map_id').value).strip()
+        self.concert_port = _as_int(self.get_parameter('concert_port').value)
         self.login_id = self.get_parameter('login_id').value
-        self.login_pwd = self.get_parameter('login_pwd').value
         self.api_key = self.get_parameter('api_key').value
-        configured_action_name = str(self.get_parameter('action_name').value).strip()
+
+        configured_action_name = _as_text(self.get_parameter('action_name').value)
         if configured_action_name:
             self.action_name = (
                 configured_action_name
@@ -74,22 +217,48 @@ class DockActionServer(Node):
         else:
             self.action_name = '/navigate_and_dock'
 
+        self.task_name = self.get_parameter('task_name').value
+        worker_name_param = self.get_parameter('worker_name').value
+        self.worker_name = worker_name_param if worker_name_param else self.login_id
         self.default_marker = self.get_parameter('default_marker').value
-        self.default_marker_id = str(self.get_parameter('default_marker_id').value)
-        self.default_direction = self.get_parameter('default_direction').value
-        self.approach_distance = self.get_parameter('approach_distance').value
+        self.method = self.get_parameter('method').value
+        self.direction = _normalize_drive_direction(self.get_parameter('direction').value, 'forward')
+        self.move_direction = _normalize_drive_direction(self.get_parameter('move_direction').value, 'forward')
+        self.charge_switch = _as_bool(self.get_parameter('charge_switch').value)
+        self.finishing_timeout = _as_int(self.get_parameter('finishing_timeout').value)
+        self.do_move = _as_bool(self.get_parameter('do_move').value)
+        self.working_percent = _as_int(self.get_parameter('working_percent').value)
+        self.priority = _as_int(self.get_parameter('priority').value)
+        self.title_prefix = self.get_parameter('title_prefix').value
+        self.request_timeout = float(self.get_parameter('request_timeout').value)
+        self.wait_for_idle = _as_bool(self.get_parameter('wait_for_idle').value)
+        self.finish_on_report_success = _as_bool(self.get_parameter('finish_on_report_success').value)
+        self.idle_wait_timeout = float(self.get_parameter('idle_wait_timeout').value)
+        self.idle_poll_interval = float(self.get_parameter('idle_poll_interval').value)
+        self.require_non_idle_before_success = _as_bool(
+            self.get_parameter('require_non_idle_before_success').value
+        )
+        self.worker_state_topic = _as_text(self.get_parameter('worker_state_topic').value) or 'worker_state'
+        self.worker_state_stale_sec = float(self.get_parameter('worker_state_stale_sec').value)
+        if self.worker_state_stale_sec <= 0.0:
+            self.worker_state_stale_sec = 3.0
+        self.worker_state_wait_timeout = float(self.get_parameter('worker_state_wait_timeout').value)
+        if self.worker_state_wait_timeout <= 0.0:
+            self.worker_state_wait_timeout = 8.0
+        self.location_topic = _as_text(self.get_parameter('location_topic').value) or 'agent_location'
+        self.location_stale_sec = float(self.get_parameter('location_stale_sec').value)
+        if self.location_stale_sec <= 0.0:
+            self.location_stale_sec = 5.0
+        self.location_wait_timeout = float(self.get_parameter('location_wait_timeout').value)
+        if self.location_wait_timeout <= 0.0:
+            self.location_wait_timeout = 10.0
+        self.location_poll_interval = float(self.get_parameter('location_poll_interval').value)
+        if self.location_poll_interval <= 0.0:
+            self.location_poll_interval = 0.2
+        self.retry_interval = float(self.get_parameter('retry_interval').value)
+        if self.retry_interval <= 0.0:
+            self.retry_interval = 0.4
 
-        self.marker_rid = self.get_parameter('marker_rid').value
-        self.marker_z = self.get_parameter('marker_z').value
-        self.marker_rx = self.get_parameter('marker_rx').value
-        self.marker_ry = self.get_parameter('marker_ry').value
-        self.marker_rz = self.get_parameter('marker_rz').value
-
-        self.barrier_x = self.get_parameter('barrier_x').value
-        self.parking_type = self.get_parameter('parking_type').value
-        self.use_full_format = self.get_parameter('use_full_format').value
-
-        # Action server
         self._action_server = ActionServer(
             self,
             Dock,
@@ -97,284 +266,739 @@ class DockActionServer(Node):
             execute_callback=self.execute_callback,
             goal_callback=self.goal_callback,
             cancel_callback=self.cancel_callback,
-            callback_group=ReentrantCallbackGroup()
+            callback_group=ReentrantCallbackGroup(),
         )
 
-        self.fms_client: Optional[FMSClient] = None
+        self._worker_state_lock = threading.Lock()
+        self._worker_state_event = threading.Event()
+        self._latest_worker_payload: Optional[Dict] = None
+        self._latest_worker_stamp: float = 0.0
+        self._worker_state_sub = self.create_subscription(
+            String,
+            self.worker_state_topic,
+            self._on_worker_state,
+            10,
+        )
+        self._location_lock = threading.Lock()
+        self._location_event = threading.Event()
+        self._latest_location_name: str = ''
+        self._latest_location_stamp: float = 0.0
+        self._location_sub = self.create_subscription(
+            String,
+            self.location_topic,
+            self._on_location_state,
+            10,
+        )
 
         self.get_logger().info(
-            f'Dock Action Server started. '
-            f'Robot: {self.robot_ip}:{self.robot_port}, '
-            f'Action: {self.action_name}'
+            f'Dock Action Server started (compose mode). concert={self.concert_ip}:{self.concert_port}, '
+            f'action={self.action_name}'
         )
         self.get_logger().info(
-            f'Default marker: {self.default_marker} (id: {self.default_marker_id}), '
-            f'Approach distance: {self.approach_distance}m, '
-            f'Full format: {self.use_full_format}'
+            f'Defaults: task={self.task_name}, worker={self.worker_name}, marker={self.default_marker}, '
+            f'method={self.method}, direction={self.direction}, move_direction={self.move_direction}, '
+            f'charge_switch={self.charge_switch}, finishing_timeout={self.finishing_timeout}, '
+            f'do_move={self.do_move}, working_percent={self.working_percent}, '
+            f'wait_for_idle={self.wait_for_idle}, '
+            f'finish_on_report_success={self.finish_on_report_success}, '
+            f'idle_wait_timeout={self.idle_wait_timeout}s, '
+            f'require_non_idle_before_success={self.require_non_idle_before_success}, '
+            f'worker_state_topic={self.worker_state_topic}, worker_state_stale_sec={self.worker_state_stale_sec}, '
+            f'worker_state_wait_timeout={self.worker_state_wait_timeout}, '
+            f'location_topic={self.location_topic}, location_stale_sec={self.location_stale_sec}, '
+            f'location_wait_timeout={self.location_wait_timeout}, retry_interval={self.retry_interval}'
         )
 
     def goal_callback(self, goal_request):
-        marker = goal_request.marker_name or self.default_marker
-        self.get_logger().info(f'Received dock goal: marker={marker}')
+        marker_name = (goal_request.marker_name or self.default_marker).strip()
+        self.get_logger().info(f'Received dock goal: marker={marker_name}')
         return GoalResponse.ACCEPT
 
     def cancel_callback(self, goal_handle):
-        self.get_logger().info('Received cancel request')
+        self.get_logger().info('Received dock cancel request')
         return CancelResponse.ACCEPT
 
-    def _calc_approach_pose(self, charger_pose, distance):
-        """충전기 전방 approach_distance 위치 계산 (로봇이 충전기를 바라보는 위치)
+    @staticmethod
+    def _pick_dock_action(task_payload: Dict) -> Dict:
+        actions = task_payload.get('actions') or []
+        for action in actions:
+            if action.get('func_name') == 'dock':
+                return action
+        raise RuntimeError('No dock action found in task')
 
-        충전기 theta 방향(전면)으로 distance만큼 앞에 접근점 배치.
-        로봇 heading은 충전기를 바라보도록 theta + π.
-        """
-        theta = charger_pose['theta']
-        # 접근점 위치: 충전기 전방 (theta 방향으로 distance)
-        approach_x = charger_pose['x'] + distance * math.cos(theta)
-        approach_y = charger_pose['y'] + distance * math.sin(theta)
-        # 로봇 heading: 충전기를 바라보도록 반대 방향
-        approach_theta = theta + math.pi
-        # [-π, π] 범위로 정규화
-        if approach_theta > math.pi:
-            approach_theta -= 2 * math.pi
-        elif approach_theta < -math.pi:
-            approach_theta += 2 * math.pi
-        return {
-            'x': approach_x,
-            'y': approach_y,
-            'theta': approach_theta
-        }
+    @staticmethod
+    def _extract_action_arg_defaults(task_action: Dict) -> Dict[str, object]:
+        defaults: Dict[str, object] = {}
+        for arg in (task_action.get('args') or []):
+            if not isinstance(arg, dict):
+                continue
+            key = _as_text(arg.get('key'))
+            if not key:
+                continue
+            value = arg.get('value')
+            if value is not None:
+                defaults[key] = value
+                continue
+            value_alias = arg.get('value_alias')
+            if isinstance(value_alias, dict) and value_alias.get('value') is not None:
+                defaults[key] = value_alias.get('value')
+                continue
+            default_obj = arg.get('default')
+            if isinstance(default_obj, dict) and 'value' in default_obj:
+                defaults[key] = default_obj.get('value')
+                continue
+            if default_obj is not None:
+                defaults[key] = default_obj
+        return defaults
+
+    @staticmethod
+    def _resolve_action_message(task_action: Dict, arg_defaults: Dict[str, object], keys) -> str:
+        for key in keys:
+            text = _as_text(arg_defaults.get(key))
+            if text:
+                return text
+        for key in keys:
+            text = _as_text(task_action.get(key))
+            if text:
+                return text
+        return ''
+
+    @staticmethod
+    def _is_idle_worker(worker_payload: Dict) -> bool:
+        status = _as_text(worker_payload.get('status')).lower()
+        status_p = _as_text(worker_payload.get('status_p')).lower()
+        return status == 'idle' or status_p == 'idle'
+
+    @staticmethod
+    def _is_report_success(status: str) -> bool:
+        normalized = _as_text(status).lower()
+        return normalized in ('finished', 'done', 'success', 'succeeded')
+
+    @staticmethod
+    def _is_report_failure(status: str) -> bool:
+        normalized = _as_text(status).lower()
+        return normalized in ('cancel', 'canceled', 'cancelled', 'abort', 'aborted', 'fail', 'failed', 'failure', 'error')
+
+    @staticmethod
+    def _extract_report_status(report_payload: Dict) -> str:
+        if isinstance(report_payload, dict):
+            result_obj = report_payload.get('result')
+            if isinstance(result_obj, dict):
+                nested = _as_text(result_obj.get('status')).lower()
+                if nested:
+                    return nested
+            return _as_text(report_payload.get('status')).lower()
+        return ''
+
+    @staticmethod
+    def _normalize_name(value: str) -> str:
+        text = _as_text(value).lower()
+        return ''.join(ch for ch in text if ch.isalnum())
+
+    @staticmethod
+    def _is_invalid_task_error(exc: Exception) -> bool:
+        text = _as_text(exc).lower()
+        return 'invalid task name' in text or 'task not found' in text
+
+    def _on_worker_state(self, msg: String) -> None:
+        try:
+            data = json.loads(msg.data)
+        except Exception:
+            return
+        if not isinstance(data, dict):
+            return
+        payload = data.get('payload')
+        if not isinstance(payload, dict):
+            return
+
+        worker_name = _as_text(data.get('worker_name'))
+        login_id = _as_text(data.get('login_id'))
+        expected = {_as_text(self.worker_name), _as_text(self.login_id)}
+        if worker_name and expected and worker_name not in expected:
+            return
+        if login_id and expected and login_id not in expected:
+            return
+
+        with self._worker_state_lock:
+            self._latest_worker_payload = payload
+            self._latest_worker_stamp = time.time()
+        self._worker_state_event.set()
+
+    def _on_location_state(self, msg: String) -> None:
+        location_name = _as_text(msg.data)
+        if not location_name:
+            return
+        with self._location_lock:
+            self._latest_location_name = location_name
+            self._latest_location_stamp = time.time()
+        self._location_event.set()
+
+    def _get_topic_worker_payload(self, max_age_sec: Optional[float] = None) -> Optional[Dict]:
+        with self._worker_state_lock:
+            payload = self._latest_worker_payload
+            stamp = self._latest_worker_stamp
+        if not isinstance(payload, dict):
+            return None
+        if max_age_sec is not None and max_age_sec > 0.0:
+            if (time.time() - stamp) > max_age_sec:
+                return None
+        return dict(payload)
+
+    def _wait_topic_worker_payload(self, timeout_sec: float) -> Optional[Dict]:
+        deadline = time.time() + max(0.1, timeout_sec)
+        while rclpy.ok() and time.time() < deadline:
+            payload = self._get_topic_worker_payload(max_age_sec=self.worker_state_stale_sec)
+            if payload:
+                return payload
+            remain = max(0.01, deadline - time.time())
+            self._worker_state_event.wait(timeout=min(0.2, remain))
+            self._worker_state_event.clear()
+        return None
+
+    def _get_topic_location(self, max_age_sec: Optional[float] = None) -> Optional[str]:
+        with self._location_lock:
+            location_name = self._latest_location_name
+            stamp = self._latest_location_stamp
+        if not location_name:
+            return None
+        if max_age_sec is not None and max_age_sec > 0.0:
+            if (time.time() - stamp) > max_age_sec:
+                return None
+        return location_name
+
+    def _ensure_target_location(
+        self,
+        goal_handle,
+        feedback: Dock.Feedback,
+        expected_name: str,
+        progress_floor: float = 0.9,
+    ) -> Optional[str]:
+        expected = _as_text(expected_name)
+        if not expected:
+            return None
+        expected_norm = self._normalize_name(expected)
+        if not expected_norm:
+            return None
+
+        deadline = time.time() + self.location_wait_timeout
+        last_location = ''
+        while rclpy.ok() and time.time() < deadline:
+            if goal_handle.is_cancel_requested:
+                return 'Cancelled'
+            current = self._get_topic_location(max_age_sec=self.location_stale_sec)
+            if current:
+                last_location = current
+                if self._normalize_name(current) == expected_norm:
+                    return None
+            feedback.status = (
+                f'Verifying final location (expected={expected}, current={last_location or "-"})'
+            )
+            elapsed = max(0.0, time.time() - (deadline - self.location_wait_timeout))
+            ratio = min(elapsed / max(self.location_wait_timeout, 0.1), 1.0)
+            feedback.progress = progress_floor + (0.09 * ratio)
+            goal_handle.publish_feedback(feedback)
+            remain = max(0.01, deadline - time.time())
+            self._location_event.wait(timeout=min(self.location_poll_interval, remain))
+            self._location_event.clear()
+
+        if last_location:
+            return (
+                f'Dock finished but location mismatch: expected={expected}, current={last_location}'
+            )
+        return (
+            f'Dock finished but no fresh location from topic "{self.location_topic}"'
+        )
+
+    def _retry_until_success(
+        self,
+        label: str,
+        callback,
+        goal_handle,
+        feedback: Dock.Feedback,
+        progress: float,
+        reconnect_client: Optional[ConcertComposeClient] = None,
+        reconnect_label: str = '',
+    ):
+        attempt = 0
+        while rclpy.ok():
+            if goal_handle.is_cancel_requested:
+                raise RuntimeError('Cancelled')
+            attempt += 1
+            try:
+                return callback()
+            except Exception as exc:
+                if attempt == 1 or attempt % 5 == 0:
+                    self.get_logger().warning(f'{label} retry#{attempt}: {exc}')
+                if reconnect_client is not None:
+                    self._reconnect_client_once(
+                        reconnect_client,
+                        reconnect_label or f'{label} retry',
+                    )
+                feedback.status = f'{label} retry#{attempt}'
+                feedback.progress = progress
+                goal_handle.publish_feedback(feedback)
+                time.sleep(self.retry_interval)
+        raise RuntimeError(f'{label} interrupted')
+
+    def _reconnect_client_once(self, client: ConcertComposeClient, label: str) -> None:
+        try:
+            client.close()
+        except Exception:
+            pass
+        try:
+            client.connect()
+            client.login()
+            self.get_logger().warning(f'{label}: websocket reconnected')
+        except Exception as exc:
+            self.get_logger().warning(f'{label}: reconnect failed: {exc}')
+
+    @staticmethod
+    def _connect_and_login_once(client: ConcertComposeClient) -> None:
+        try:
+            client.close()
+        except Exception:
+            pass
+        client.connect()
+        client.login()
 
     async def execute_callback(self, goal_handle):
         result = Dock.Result()
+        feedback = Dock.Feedback()
 
-        # Determine marker info
         requested_marker_name = (goal_handle.request.marker_name or '').strip()
         marker_name = requested_marker_name or self.default_marker
-        direction = self.default_direction
-        effective_map_id = self.map_id
-
         result.requested_marker_name = requested_marker_name
 
-        self.get_logger().info(f'Executing dock: marker={marker_name}')
-
-        # Create FMS client
-        self.fms_client = FMSClient(
-            robot_ip=self.robot_ip,
-            robot_port=self.robot_port,
+        client = ConcertComposeClient(
             concert_ip=self.concert_ip,
             concert_port=self.concert_port,
-            login_id=self.login_id,
-            login_pwd=self.login_pwd,
-            api_key=self.api_key
+            api_key=self.api_key,
+            timeout=self.request_timeout,
         )
 
         try:
-            feedback = Dock.Feedback()
-
-            # ========================================
-            # Step 1: Get charger waypoint pose + marker_id
-            # ========================================
-            feedback.status = 'Getting charger marker info...'
-            feedback.progress = 0.05
-            goal_handle.publish_feedback(feedback)
-
-            if not effective_map_id:
-                feedback.status = 'Resolving current map id...'
-                feedback.progress = 0.08
-                goal_handle.publish_feedback(feedback)
-                resolved_map_id = await self.fms_client.get_current_map_id(self.login_id)
-                if resolved_map_id:
-                    effective_map_id = resolved_map_id
-                    self.get_logger().info(
-                        f'Auto-resolved map_id from worker({self.login_id}): {effective_map_id}'
-                    )
-                else:
-                    self.get_logger().warning(
-                        f'Failed to auto-resolve map_id from worker({self.login_id}), '
-                        'trying resource lookup without map filter.'
-                    )
-
-            marker_info = await self.fms_client.get_marker_info(
-                marker_name, effective_map_id
-            )
-
-            if marker_info is None:
+            if goal_handle.is_cancel_requested:
                 result.success = False
-                result.message = f'Failed to get marker info: {marker_name}'
-                self.get_logger().error(result.message)
-                goal_handle.abort()
+                result.message = 'Cancelled'
+                goal_handle.canceled()
                 return result
 
-            charger_pose = marker_info['pose']
-            marker_id = str(marker_info['marker_id'])
-
-            self.get_logger().info(
-                f'Charger pose: x={charger_pose["x"]:.4f}, '
-                f'y={charger_pose["y"]:.4f}, theta={charger_pose["theta"]:.4f}, '
-                f'marker_id={marker_id}'
-            )
-
-            # ========================================
-            # Step 2: Calculate approach point (charger 전방)
-            # ========================================
-            approach_pose = self._calc_approach_pose(
-                charger_pose, self.approach_distance
-            )
-
-            self.get_logger().info(
-                f'Approach pose: x={approach_pose["x"]:.4f}, '
-                f'y={approach_pose["y"]:.4f}, theta={approach_pose["theta"]:.4f}'
-            )
-
-            # ========================================
-            # Step 3: Connect to robot
-            # ========================================
-            feedback.status = 'Connecting to robot...'
+            feedback.status = 'Connecting to Concert'
             feedback.progress = 0.1
             goal_handle.publish_feedback(feedback)
 
-            if not await self.fms_client.connect_robot():
-                result.success = False
-                result.message = 'Failed to connect to robot'
-                self.get_logger().error(result.message)
-                goal_handle.abort()
-                return result
-
-            # ========================================
-            # Step 4: Move to approach point
-            # ========================================
-            if goal_handle.is_cancel_requested:
-                return self._handle_cancel(goal_handle, result)
-
-            feedback.status = 'Moving to charger approach point...'
-            feedback.progress = 0.15
-            goal_handle.publish_feedback(feedback)
-
-            self.get_logger().info('Step 1/2: Moving to approach point')
-
-            self.fms_client.send_move_ext_sync(
-                pose=approach_pose,
-                uuid='dock_approach_1'
+            self._retry_until_success(
+                'connect/login',
+                lambda: self._connect_and_login_once(client),
+                goal_handle,
+                feedback,
+                0.16,
             )
 
-            def approach_feedback_cb(status, seq):
-                if goal_handle.is_cancel_requested:
-                    return
-                feedback.status = f'Approaching charger: {status}'
-                feedback.progress = min(0.15 + (seq * 0.005), 0.4)
-                goal_handle.publish_feedback(feedback)
+            feedback.status = 'Resolving worker/resource/task'
+            feedback.progress = 0.3
+            goal_handle.publish_feedback(feedback)
 
-            success, message = self.fms_client.wait_for_move_result_sync(
-                uuid='dock_approach_1',
-                timeout=120.0,
-                feedback_callback=approach_feedback_cb
+            worker_payload = self._wait_topic_worker_payload(self.worker_state_wait_timeout)
+            if not worker_payload:
+                worker_payload = self._retry_until_success(
+                    'req_get_worker',
+                    lambda: client.get_worker(self.worker_name),
+                    goal_handle,
+                    feedback,
+                    0.3,
+                    reconnect_client=client,
+                    reconnect_label='dock req_get_worker retry',
+                )
+            worker_id = worker_payload.get('id') or worker_payload.get('_id')
+            if not worker_id:
+                worker_payload = self._retry_until_success(
+                    'req_get_worker',
+                    lambda: client.get_worker(self.worker_name),
+                    goal_handle,
+                    feedback,
+                    0.3,
+                    reconnect_client=client,
+                    reconnect_label='dock req_get_worker retry',
+                )
+                worker_id = worker_payload.get('id') or worker_payload.get('_id')
+            if not worker_id:
+                raise RuntimeError(f'Worker not found: {self.worker_name}')
+            worker_id = str(worker_id)
+
+            resource_id = self._retry_until_success(
+                'req_get_resource',
+                lambda: client.get_resource_id(marker_name),
+                goal_handle,
+                feedback,
+                0.34,
+                reconnect_client=client,
+                reconnect_label='dock req_get_resource retry',
+            )
+            task_payload = self._retry_until_success(
+                'req_get_task',
+                lambda: client.get_task(self.task_name),
+                goal_handle,
+                feedback,
+                0.38,
+                reconnect_client=client,
+                reconnect_label='dock req_get_task retry',
+            )
+            resolved_task_name = _as_text(task_payload.get('name')) or self.task_name
+            resolved_task_ref = _as_text(task_payload.get('id') or task_payload.get('_id')) or resolved_task_name
+            if not resolved_task_ref:
+                raise RuntimeError('Resolved task has no id/name')
+
+            dock_action = self._pick_dock_action(task_payload)
+            dock_arg_defaults = self._extract_action_arg_defaults(dock_action)
+            dock_success_message = self._resolve_action_message(
+                dock_action,
+                dock_arg_defaults,
+                ('success_message', 'success_msg', 'on_success_message'),
+            )
+            dock_failure_message = self._resolve_action_message(
+                dock_action,
+                dock_arg_defaults,
+                ('failure_message', 'failure_msg', 'on_failure_message'),
             )
 
-            if goal_handle.is_cancel_requested:
-                return self._handle_cancel(goal_handle, result)
+            task_arg_keys = {
+                arg.get('key')
+                for arg in (dock_action.get('args') or [])
+                if isinstance(arg, dict) and arg.get('key')
+            }
 
-            if not success:
-                result.success = False
-                result.message = f'Approach failed: {message}'
-                self.get_logger().error(result.message)
-                goal_handle.abort()
-                return result
+            if task_arg_keys:
+                final_args = {
+                    key: dock_arg_defaults.get(key)
+                    for key in task_arg_keys
+                    if key in dock_arg_defaults
+                }
 
-            self.get_logger().info('Step 1/2 complete: Arrived at approach point')
+                def _override(aliases, value):
+                    for key in aliases:
+                        if key in task_arg_keys:
+                            final_args[key] = value
 
-            # ========================================
-            # Step 5: Send dock command (forward, marker, charge)
-            # ========================================
-            if goal_handle.is_cancel_requested:
-                return self._handle_cancel(goal_handle, result)
+                _override(('resource',), resource_id)
+                _override(('direction',), self.direction)
+                _override(('move_direction',), self.move_direction)
+                _override(('charge_switch',), self.charge_switch)
+                _override(('method',), self.method)
+                _override(('finishing_timeout',), self.finishing_timeout)
+                _override(('do_move',), self.do_move)
+                _override(('working_percent',), int(self.working_percent))
+            else:
+                final_args = {
+                    'resource': resource_id,
+                    'direction': self.direction,
+                    'move_direction': self.move_direction,
+                    'charge_switch': self.charge_switch,
+                    'method': self.method,
+                    'finishing_timeout': self.finishing_timeout,
+                    'do_move': self.do_move,
+                    'working_percent': int(self.working_percent),
+                }
 
-            feedback.status = 'Sending dock command...'
-            feedback.progress = 0.45
-            goal_handle.publish_feedback(feedback)
+            compose_title = f'{self.title_prefix}_{int(time.time())}'
+
+            def make_compose_params(args_dict: Dict, task_ref: str) -> Dict:
+                return {
+                    'title': compose_title,
+                    'worker': worker_id,
+                    'task': task_ref,
+                    'instructions': [
+                        {
+                            'id': str(uuid.uuid4()),
+                            'func_name': 'dock',
+                            'args': args_dict,
+                        }
+                    ],
+                    'priority': self.priority,
+                }
+
+            compose_task_candidates = []
+            for candidate in (resolved_task_name, resolved_task_ref, _as_text(self.task_name)):
+                text = _as_text(candidate)
+                if text and text not in compose_task_candidates:
+                    compose_task_candidates.append(text)
 
             self.get_logger().info(
-                f'Step 2/2: Sending dock command (marker_id={marker_id}, '
-                f'direction={direction}, full_format={self.use_full_format})'
-            )
-
-            self.fms_client.send_dock_sync(
-                marker_id=marker_id,
-                direction=direction,
-                uuid='dock_action_1',
-                pose=charger_pose,
-                marker_rid=self.marker_rid,
-                marker_z=self.marker_z,
-                marker_rx=self.marker_rx,
-                marker_ry=self.marker_ry,
-                marker_rz=self.marker_rz,
-                barrier_x=self.barrier_x,
-                parking_type=self.parking_type,
-                full_format=self.use_full_format
-            )
-
-            # Wait for dock result
-            def dock_feedback_cb(status, seq):
-                if goal_handle.is_cancel_requested:
-                    return
-                feedback.status = f'Docking: {status}'
-                feedback.progress = min(0.45 + (seq * 0.005), 0.95)
-                goal_handle.publish_feedback(feedback)
-
-            feedback.status = 'Docking in progress...'
-            feedback.progress = 0.5
-            goal_handle.publish_feedback(feedback)
-
-            success, message = self.fms_client.wait_for_dock_result_sync(
-                uuid='dock_action_1',
-                timeout=300.0,
-                feedback_callback=dock_feedback_cb
+                f'Compose dock job: task_ref={resolved_task_ref}, task_name={resolved_task_name}, '
+                f'worker={self.worker_name}({worker_id}), '
+                f'resource={marker_name}({resource_id}), args={final_args}'
             )
 
             if goal_handle.is_cancel_requested:
-                return self._handle_cancel(goal_handle, result)
+                result.success = False
+                result.message = 'Cancelled'
+                goal_handle.canceled()
+                return result
 
-            result.success = success
-            result.message = message
+            feedback.status = 'Sending req_compose_job'
+            feedback.progress = 0.6
+            goal_handle.publish_feedback(feedback)
 
-            if success:
-                feedback.status = 'Dock & charging started'
+            def _compose_once():
+                last_exc: Optional[Exception] = None
+                for task_candidate in compose_task_candidates:
+                    compose_resp_local = client.compose_job(
+                        make_compose_params(final_args, task_candidate)
+                    )
+                    if compose_resp_local.get('isSuccess', False):
+                        return compose_resp_local
+                    error = compose_resp_local.get('error') or {}
+                    message = error.get('message') or str(error) or 'req_compose_job failed'
+                    exc = RuntimeError(message)
+                    if self._is_invalid_task_error(exc):
+                        self.get_logger().warning(
+                            f'Compose with task={task_candidate} failed: {message}. trying next candidate'
+                        )
+                        last_exc = exc
+                        continue
+                    raise exc
+
+                if last_exc is not None:
+                    raise last_exc
+                raise RuntimeError('req_compose_job failed')
+
+            compose_resp = self._retry_until_success(
+                'req_compose_job',
+                _compose_once,
+                goal_handle,
+                feedback,
+                0.6,
+                reconnect_client=client,
+                reconnect_label='dock compose retry',
+            )
+
+            self.get_logger().info(f'Compose success. used_args={final_args}')
+
+            payload = compose_resp.get('payload') or {}
+            report_id = payload.get('id') or payload.get('_id') or payload.get('report_id')
+            compose_message = (
+                f'Job composed successfully. report_id={report_id}'
+                if report_id
+                else 'Job composed successfully'
+            )
+
+            if not self.wait_for_idle:
+                result.success = True
+                result.message = compose_message
+                feedback.status = 'Dock job composed'
                 feedback.progress = 1.0
                 goal_handle.publish_feedback(feedback)
                 goal_handle.succeed()
-                self.get_logger().info('Dock completed successfully - charging started')
-            else:
-                goal_handle.abort()
-                self.get_logger().error(f'Dock failed: {message}')
+                self.get_logger().info(result.message)
+                return result
 
-        except Exception as e:
+            feedback.status = 'Dock job composed, waiting execution status'
+            feedback.progress = 0.7
+            goal_handle.publish_feedback(feedback)
+
+            wait_start = time.time()
+            last_poll_error = ''
+            last_report_status = ''
+
+            if report_id:
+                while rclpy.ok():
+                    if goal_handle.is_cancel_requested:
+                        result.success = False
+                        result.message = 'Cancelled'
+                        goal_handle.canceled()
+                        return result
+
+                    try:
+                        report_payload = client.get_report(str(report_id))
+                        last_report_status = self._extract_report_status(report_payload)
+
+                        if self._is_report_success(last_report_status):
+                            if self.finish_on_report_success:
+                                location_error = self._ensure_target_location(
+                                    goal_handle,
+                                    feedback,
+                                    marker_name,
+                                )
+                                if location_error:
+                                    result.success = False
+                                    result.message = location_error
+                                    goal_handle.abort()
+                                    self.get_logger().error(result.message)
+                                    return result
+                                result.success = True
+                                result.message = dock_success_message or (
+                                    f'{compose_message}, report finished (status={last_report_status})'
+                                )
+                                feedback.status = f'Report finished ({last_report_status})'
+                                feedback.progress = 1.0
+                                goal_handle.publish_feedback(feedback)
+                                goal_handle.succeed()
+                                self.get_logger().info(result.message)
+                                return result
+                            break
+
+                        if self._is_report_failure(last_report_status):
+                            result.success = False
+                            fallback_failure = f'Dock report failed (status={last_report_status})'
+                            result.message = dock_failure_message or fallback_failure
+                            if dock_failure_message:
+                                self.get_logger().error(fallback_failure)
+                            goal_handle.abort()
+                            self.get_logger().error(result.message)
+                            return result
+
+                        feedback.status = f'Waiting report completion (status={last_report_status or "-"})'
+                        elapsed = time.time() - wait_start
+                        if self.idle_wait_timeout > 0.0:
+                            ratio = min(elapsed / self.idle_wait_timeout, 1.0)
+                            feedback.progress = 0.7 + (0.29 * ratio)
+                        else:
+                            feedback.progress = 0.8
+                        goal_handle.publish_feedback(feedback)
+                    except Exception as poll_exc:
+                        last_poll_error = str(poll_exc)
+                        self._reconnect_client_once(client, 'dock report polling')
+                        feedback.status = f'Waiting report completion (poll error: {last_poll_error})'
+                        goal_handle.publish_feedback(feedback)
+
+                    if self.idle_wait_timeout > 0.0 and (time.time() - wait_start) >= self.idle_wait_timeout:
+                        result.success = False
+                        if last_poll_error:
+                            fallback_failure = (
+                                'Dock job composed but report wait timeout. '
+                                f'Last poll error: {last_poll_error}'
+                            )
+                        else:
+                            fallback_failure = (
+                                'Dock job composed but report wait timeout '
+                                f'(status={last_report_status or "-"})'
+                            )
+                        result.message = dock_failure_message or fallback_failure
+                        if dock_failure_message:
+                            self.get_logger().error(fallback_failure)
+                        goal_handle.abort()
+                        self.get_logger().error(result.message)
+                        return result
+
+                    time.sleep(max(0.05, self.idle_poll_interval))
+
+            seen_non_idle = False
+            last_status = ''
+            last_status_p = ''
+
+            while rclpy.ok():
+                if goal_handle.is_cancel_requested:
+                    result.success = False
+                    result.message = 'Cancelled'
+                    goal_handle.canceled()
+                    return result
+
+                try:
+                    worker_payload = self._get_topic_worker_payload(max_age_sec=self.worker_state_stale_sec)
+                    source = 'topic'
+                    if not worker_payload:
+                        worker_payload = self._retry_until_success(
+                            'req_get_worker',
+                            lambda: client.get_worker(self.worker_name),
+                            goal_handle,
+                            feedback,
+                            0.82,
+                            reconnect_client=client,
+                            reconnect_label='dock worker-idle retry',
+                        )
+                        source = 'api'
+                    last_status = _as_text(worker_payload.get('status')).lower()
+                    last_status_p = _as_text(worker_payload.get('status_p')).lower()
+                    is_idle = self._is_idle_worker(worker_payload)
+                    if not is_idle:
+                        seen_non_idle = True
+
+                    can_complete = is_idle and (
+                        (not self.require_non_idle_before_success) or seen_non_idle
+                    )
+                    if can_complete:
+                        location_error = self._ensure_target_location(
+                            goal_handle,
+                            feedback,
+                            marker_name,
+                        )
+                        if location_error:
+                            result.success = False
+                            result.message = location_error
+                            goal_handle.abort()
+                            self.get_logger().error(result.message)
+                            return result
+                        result.success = True
+                        result.message = dock_success_message or f'{compose_message}, worker is idle'
+                        feedback.status = 'Worker idle'
+                        feedback.progress = 1.0
+                        goal_handle.publish_feedback(feedback)
+                        goal_handle.succeed()
+                        self.get_logger().info(result.message)
+                        return result
+
+                    if is_idle and self.require_non_idle_before_success and not seen_non_idle:
+                        feedback.status = (
+                            f'Waiting job start (still idle: status={last_status or "-"}, '
+                            f'status_p={last_status_p or "-"}, source={source})'
+                        )
+                    else:
+                        feedback.status = (
+                            f'Waiting worker idle (status={last_status or "-"}, '
+                            f'status_p={last_status_p or "-"}, source={source})'
+                        )
+                    elapsed = time.time() - wait_start
+                    if self.idle_wait_timeout > 0.0:
+                        ratio = min(elapsed / self.idle_wait_timeout, 1.0)
+                        feedback.progress = 0.7 + (0.29 * ratio)
+                    else:
+                        feedback.progress = 0.8
+                    goal_handle.publish_feedback(feedback)
+                except Exception as poll_exc:
+                    last_poll_error = str(poll_exc)
+                    self._reconnect_client_once(client, 'dock worker polling')
+                    feedback.status = f'Waiting worker idle (poll error: {last_poll_error})'
+                    goal_handle.publish_feedback(feedback)
+
+                if self.idle_wait_timeout > 0.0 and (time.time() - wait_start) >= self.idle_wait_timeout:
+                    result.success = False
+                    if last_poll_error:
+                        fallback_failure = (
+                            'Dock job composed but idle wait timeout. '
+                            f'Last poll error: {last_poll_error}'
+                        )
+                    else:
+                        if self.require_non_idle_before_success and not seen_non_idle:
+                            fallback_failure = (
+                                'Dock job composed but worker never left idle '
+                                f'(status={last_status or "-"}, status_p={last_status_p or "-"})'
+                            )
+                        else:
+                            fallback_failure = (
+                                'Dock job composed but idle wait timeout '
+                                f'(status={last_status or "-"}, status_p={last_status_p or "-"})'
+                            )
+                    result.message = dock_failure_message or fallback_failure
+                    if dock_failure_message:
+                        self.get_logger().error(fallback_failure)
+                    goal_handle.abort()
+                    self.get_logger().error(result.message)
+                    return result
+
+                time.sleep(max(0.05, self.idle_poll_interval))
+
+        except Exception as exc:
             result.success = False
-            result.message = str(e)
-            self.get_logger().error(f'Dock exception: {e}')
-            import traceback
-            self.get_logger().error(traceback.format_exc())
+            result.message = str(exc)
+            self.get_logger().error(f'Dock compose exception: {exc}')
             goal_handle.abort()
-
+            return result
         finally:
-            if self.fms_client:
-                await self.fms_client.close_all()
-                self.fms_client = None
-
-        return result
-
-    def _handle_cancel(self, goal_handle, result):
-        if self.fms_client:
-            self.fms_client.send_stop_sync()
-        result.success = False
-        result.message = 'Cancelled'
-        goal_handle.canceled()
-        self.get_logger().info('Dock cancelled')
-        return result
+            client.close()
 
 
 def main(args=None):
     rclpy.init(args=args)
-
     node = DockActionServer()
 
     executor = MultiThreadedExecutor()
