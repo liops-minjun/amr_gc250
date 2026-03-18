@@ -197,6 +197,15 @@ def _launch_setup(context, *args, **kwargs):
         'stop_result_timeout': 'result_timeout',
     }
 
+    wait_for_charging_mapping = {
+        'wait_for_charging_action_name': 'action_name',
+        'wait_for_charging_battery_topic': 'battery_topic',
+        'wait_for_charging_target_percent': 'target_percent',
+        'wait_for_charging_feedback_interval': 'feedback_interval',
+        'wait_for_charging_battery_stale_sec': 'battery_stale_sec',
+        'wait_for_charging_max_wait_sec': 'max_wait_sec',
+    }
+
     worker_state_mapping = {
         'worker_state_worker_name': 'worker_name',
         'worker_state_topic': 'topic_name',
@@ -319,6 +328,17 @@ def _launch_setup(context, *args, **kwargs):
         ],
     )
 
+    wait_for_charging_action_server = Node(
+        package='amr_gc250',
+        executable='wait_for_charging_action_server',
+        name='wait_for_charging_action_server',
+        output='screen',
+        parameters=[
+            params_file,
+            _collect_overrides(context, wait_for_charging_mapping),
+        ],
+    )
+
     worker_state_publisher = Node(
         package='amr_gc250',
         executable='worker_state_publisher',
@@ -378,6 +398,7 @@ def _launch_setup(context, *args, **kwargs):
         unpark_action_server,
         spin_action_server,
         stop_action_server,
+        wait_for_charging_action_server,
         worker_state_publisher,
         battery_state_publisher,
         location_state_publisher,
@@ -454,6 +475,10 @@ def generate_launch_description():
         'spin_avoidance', 'spin_tolerance',
         # Stop
         'stop_action_name', 'stop_result_timeout',
+        # Wait for charging
+        'wait_for_charging_action_name', 'wait_for_charging_battery_topic',
+        'wait_for_charging_target_percent', 'wait_for_charging_feedback_interval',
+        'wait_for_charging_battery_stale_sec', 'wait_for_charging_max_wait_sec',
         # Worker state publisher
         'worker_state_worker_name', 'worker_state_topic', 'worker_state_poll_interval',
         # Battery publisher

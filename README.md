@@ -6,6 +6,7 @@ GC250 AMR 전용 ROS2 액션 서버 패키지입니다.
 - `/navigate`
 - `/navigate_and_dock`
 - `/navigate_and_park`
+- `/wait_for_charging`
 - `/unpark`
 - `/spin`
 - `/stop`
@@ -90,6 +91,14 @@ ros2 launch amr_gc250 amr_gc250.launch.py
 - `worker_name` (비우면 `login_id` 사용)
 - `topic_name` (기본: `battery_state`)
 - `poll_interval` (기본: `2.0`초)
+
+`wait_for_charging_action_server` 기본 파라미터(`config/amr_gc250.yaml`):
+- `action_name` (기본: `/wait_for_charging`)
+- `battery_topic` (기본: `battery_state`)
+- `target_percent` (기본: `50.0`)
+- `feedback_interval` (기본: `0.5`초)
+- `battery_stale_sec` (기본: `10.0`초)
+- `max_wait_sec` (기본: `-1.0`, 음수면 무제한 대기)
 
 `location_state_publisher` 기본 파라미터(`config/amr_gc250.yaml`):
 - `worker_name` (비우면 `login_id` 사용)

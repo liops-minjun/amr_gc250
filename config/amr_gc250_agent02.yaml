@@ -131,6 +131,15 @@ stop_action_server:
   ros__parameters:
     result_timeout: 10.0
 
+wait_for_charging_action_server:
+  ros__parameters:
+    action_name: /wait_for_charging
+    battery_topic: battery_state
+    target_percent: 50.0
+    feedback_interval: 0.5
+    battery_stale_sec: 10.0
+    max_wait_sec: -1.0
+
 worker_state_publisher:
   ros__parameters:
     worker_name: ""
